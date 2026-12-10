@@ -62,11 +62,8 @@ impl Client {
         page: &PageOpts,
         operation: Option<&str>,
     ) -> Result<Response> {
-        let mut url = req.url.clone();
-        if let Some(n) = page.per_page {
-            url.push(if url.contains('?') { '&' } else { '?' });
-            url.push_str(&format!("per_page={n}"));
-        }
+        let url = page_url(&req.url, page.per_page);
+        let mut visited = std::collections::HashSet::from([url.clone()]);
         let first = self.send_one(req.method, &url, req.body.as_ref(), operation)?;
         let mut resp = Response {
             status: first.status,
@@ -89,6 +86,10 @@ impl Client {
             let Some(next) = resp.next_url.take() else {
                 break;
             };
+            // A link back to a page already fetched would loop forever.
+            if !visited.insert(next.clone()) {
+                break;
+            }
             if !same_origin(&url, &next) {
                 return Err(Error::Api {
                     status: resp.status,
@@ -285,6 +286,17 @@ pub fn describe(req: &Prepared) -> String {
         out.push('\n');
     }
     out
+}
+
+/// The first page's URL with `per_page` added, as sent and as --dry-run prints it.
+pub fn page_url(url: &str, per_page: Option<u32>) -> String {
+    match per_page {
+        Some(n) => format!(
+            "{url}{}per_page={n}",
+            if url.contains('?') { '&' } else { '?' }
+        ),
+        None => url.to_string(),
+    }
 }
 
 /// Pagination links are followed only to the scheme, host and port of the first
@@ -536,6 +548,27 @@ mod tests {
             "{}",
             err.message().len()
         );
+    }
+
+    #[test]
+    fn a_next_link_back_to_a_visited_page_stops_paging() {
+        let server = MockServer::start();
+        let url = server.url("/loop");
+        let page = server.mock(|when, then| {
+            when.path("/loop");
+            then.status(200)
+                .header("Link", format!("<{url}>; rel=\"next\""))
+                .json_body(json!([{"id": 1}]));
+        });
+        let all = PageOpts {
+            all: true,
+            ..Default::default()
+        };
+        let resp = client()
+            .send(&get(server.url("/loop")), &all, None)
+            .unwrap();
+        assert_eq!(resp.body.unwrap().as_array().unwrap().len(), 1);
+        page.assert_calls(1);
     }
 
     #[test]

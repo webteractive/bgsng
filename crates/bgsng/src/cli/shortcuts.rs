@@ -109,10 +109,11 @@ pub fn commands() -> Vec<Command> {
         update("ignore", "Ignore an error"),
         update("open", "Reopen an error"),
         update("snooze", "Snooze an error until a reopen rule fires")
-            .arg(Arg::new("for").long("for").value_name("DURATION").help("Reopen if it occurs after this long, e.g. 12h or 7d"))
+            .arg(Arg::new("for").long("for").value_name("DURATION").conflicts_with_all(["occurrences", "users"]).help("Reopen if it occurs after this long, e.g. 12h or 7d"))
             .arg(
                 Arg::new("occurrences")
                     .long("occurrences")
+                    .conflicts_with("users")
                     .value_name("N")
                     .value_parser(clap::value_parser!(u64))
                     .help("Reopen after N more occurrences (with --hours: N occurrences within that window)"),
@@ -175,7 +176,8 @@ pub fn parse_duration(s: &str) -> Result<u64> {
             )));
         }
     };
-    Ok(n * factor)
+    n.checked_mul(factor)
+        .ok_or_else(|| Error::Usage(format!("{s:?} is too long a duration")))
 }
 
 fn reopen_rules(m: &ArgMatches) -> Result<Value> {
@@ -401,5 +403,7 @@ mod tests {
         assert_eq!(parse_duration("90").unwrap(), 90);
         assert!(parse_duration("soon").is_err());
         assert!(parse_duration("3y").is_err());
+        assert!(parse_duration("999999999999999d").is_err());
+        assert!(parse_duration("99999999999999999999").is_err());
     }
 }

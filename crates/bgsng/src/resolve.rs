@@ -78,21 +78,43 @@ pub fn resolve_project(client: &Client, base_url: &str, value: &str) -> Result<S
         return Ok(value.to_string());
     }
     let mut found: Vec<(String, Value)> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
     for org in list(client, base_url, "/user/organizations")? {
-        let projects = list(
+        // An organization whose projects this token may not list is skipped rather
+        // than failing the lookup in every other one.
+        let projects = match list(
             client,
             base_url,
             &format!("/organizations/{}/projects", field(&org, "id")),
-        )?;
+        ) {
+            Ok(p) => p,
+            Err(Error::Api {
+                status: 403 | 404, ..
+            }) => {
+                unreadable.push(field(&org, "name").to_string());
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         for p in projects.into_iter().filter(|p| matches(p, value)) {
             found.push((field(&org, "name").to_string(), p));
         }
     }
     match found.as_slice() {
         [(_, one)] => Ok(field(one, "id").to_string()),
-        [] => Err(Error::Usage(format!(
-            "no project named {value:?}; run `bgsng projects` to list them"
-        ))),
+        [] => {
+            let skipped = if unreadable.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (could not read the projects of: {})",
+                    unreadable.join(", ")
+                )
+            };
+            Err(Error::Usage(format!(
+                "no project named {value:?}{skipped}; run `bgsng projects` to list them"
+            )))
+        }
         many => Err(Error::Usage(format!(
             "{value:?} matches several projects, pass an id instead: {}",
             many.iter()

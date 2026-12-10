@@ -1024,3 +1024,70 @@ fn auth_status_network_failure_exits_6() {
     );
     assert!(!cap.stdout().contains(TOKEN));
 }
+
+// ---- Deferred minors ----
+
+#[test]
+fn dry_run_shows_per_page() {
+    let (code, out, _) = run(&[
+        "bgsng",
+        "errors",
+        "list",
+        "--project-id",
+        PROJ,
+        "--per-page",
+        "50",
+        "--dry-run",
+    ]);
+    assert_eq!(code, 0);
+    assert!(out.contains("per_page=50"), "{out}");
+}
+
+#[test]
+fn limit_zero_is_refused() {
+    let (code, _, err) = run(&["bgsng", "orgs", "--limit", "0", "--dry-run"]);
+    assert_eq!(code, 2, "{err}");
+}
+
+#[test]
+fn snooze_rules_are_exclusive() {
+    for args in [
+        &["--for", "7d", "--users", "5"][..],
+        &["--for", "7d", "--occurrences", "3"][..],
+        &["--occurrences", "3", "--users", "5"][..],
+    ] {
+        let mut argv = vec!["bgsng", "snooze", "e1", "--project", PROJ, "--dry-run"];
+        argv.extend_from_slice(args);
+        let (code, _, err) = run(&argv);
+        assert_eq!(code, 2, "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn an_unreadable_org_does_not_break_project_lookup() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET).path("/user/organizations");
+        then.status(200)
+            .json_body(json!([{"id": "o1", "name": "Locked"}, {"id": "o2", "name": "Open"}]));
+    });
+    server.mock(|when, then| {
+        when.method(GET).path("/organizations/o1/projects");
+        then.status(403).json_body(json!({"errors": ["forbidden"]}));
+    });
+    server.mock(|when, then| {
+        when.method(GET).path("/organizations/o2/projects");
+        then.status(200)
+            .json_body(json!([{"id": SHOP, "name": "Shop"}]));
+    });
+    let errors = errors_for(&server, SHOP);
+    let (code, _, err) = run_api(&server, &["bgsng", "errors", "--project", "shop"]);
+    assert_eq!(code, 0, "{err}");
+    errors.assert_calls(1);
+    let (code, _, err) = run_api(&server, &["bgsng", "errors", "--project", "nope"]);
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("Locked"),
+        "names the org it could not read: {err}"
+    );
+}

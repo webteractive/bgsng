@@ -55,7 +55,11 @@ impl GlobalOpts {
         Ok(GlobalOpts {
             json: flag("json"),
             all: flag("all"),
-            limit: m.try_get_one::<usize>("limit").ok().flatten().copied(),
+            limit: m
+                .try_get_one::<u64>("limit")
+                .ok()
+                .flatten()
+                .map(|n| usize::try_from(*n).unwrap_or(usize::MAX)),
             per_page: m.try_get_one::<u32>("per-page").ok().flatten().copied(),
             dry_run: flag("dry-run"),
             yes: flag("yes"),
@@ -91,7 +95,7 @@ fn global_args() -> Vec<Arg> {
         Arg::new("limit")
             .long("limit")
             .value_name("N")
-            .value_parser(clap::value_parser!(usize))
+            .value_parser(clap::value_parser!(u64).range(1..))
             .global(true)
             .help("Stop after N items, fetching more pages if needed")
             .help_heading("Global"),
@@ -153,6 +157,17 @@ pub fn width(ctx: &Ctx) -> usize {
         .unwrap_or(DEFAULT_WIDTH)
 }
 
+/// The --verbose paging line. The next URL comes from the server, so it is escaped
+/// like any other API text.
+fn verbose_line(resp: &client::Response) -> String {
+    format!(
+        "status: {}  total: {}  next: {}",
+        resp.status,
+        resp.total_count.map_or("-".into(), |t| t.to_string()),
+        render::sanitize(resp.next_url.as_deref().unwrap_or("-"))
+    )
+}
+
 /// Prints a response the way the global flags ask for.
 pub fn show(
     ctx: &mut Ctx,
@@ -161,13 +176,7 @@ pub fn show(
     resp: &client::Response,
 ) -> Result<()> {
     if g.verbose {
-        let _ = writeln!(
-            ctx.err,
-            "status: {}  total: {}  next: {}",
-            resp.status,
-            resp.total_count.map_or("-".into(), |t| t.to_string()),
-            resp.next_url.as_deref().unwrap_or("-")
-        );
+        let _ = writeln!(ctx.err, "{}", verbose_line(resp));
     }
     let text = if g.json {
         render::render_json(resp)
@@ -199,7 +208,11 @@ pub fn send_prepared(
         }
     };
     if g.dry_run {
-        let mut text = client::describe(req);
+        let shown = Prepared {
+            url: client::page_url(&req.url, g.per_page),
+            ..req.clone()
+        };
+        let mut text = client::describe(&shown);
         if destructive {
             text.push_str("\n(destructive: would ask for confirmation unless --yes)\n");
         }
@@ -363,6 +376,19 @@ fn run_matched(ctx: &mut Ctx, matches: &ArgMatches, leaf: &ArgMatches) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbose_line_escapes_the_next_url() {
+        let resp = client::Response {
+            status: 200,
+            body: None,
+            total_count: Some(3),
+            next_url: Some("http://x/\u{1b}[31mred".into()),
+        };
+        let line = verbose_line(&resp);
+        assert!(!line.contains('\u{1b}'), "{line}");
+        assert!(line.contains("total: 3"), "{line}");
+    }
 
     #[test]
     fn width_prefers_columns_then_terminal_then_default() {

@@ -37,10 +37,10 @@ bgsng events ERROR_ID
 bgsng event EVENT_ID
 bgsng comment ERROR_ID "Fixed in #123"
 bgsng fix|ignore|open ERROR_ID
-bgsng snooze ERROR_ID --for 7d | --occurrences N [--hours H] | --users N
+bgsng snooze ERROR_ID --for 7d | --occurrences N [--hours H] | --users N   # exactly one rule
 ```
 
-`--project` and `--org` take an id, a name or a slug (`storefront`, `"Mobile App"`). A 24-character hex value is used as an id without a lookup. Anything else is matched case-insensitively against every organization the token can see. When several projects share a name, bgsng lists them with their ids and organizations and asks you to choose. When no organization is given and the token sees only one, bgsng uses that one.
+`--project` and `--org` take an id, a name or a slug (`storefront`, `"Mobile App"`). A 24-character hex value is used as an id without a lookup. Anything else is matched case-insensitively against every organization the token can see. When several projects share a name, bgsng lists them with their ids and organizations and asks you to choose. An organization whose projects the token may not list is skipped, and named if no project matches. When no organization is given and the token sees only one, bgsng uses that one.
 
 ## Every operation
 
@@ -66,7 +66,7 @@ bgsng api PATCH /projects/ID/errors/ID --body '{"operation":"fix"}'
 ## Filters, paging, output
 
 - **Filters:** `--filter error.status:eq:open` (repeatable) becomes Bugsnag's `filters[error.status][][type]=eq&filters[error.status][][value]=open`. Values may contain colons.
-- **Paging:** one page by default. `--limit N` follows pages until N items, `--all` follows every page, `--per-page N` sets the page size (Bugsnag's maximum is 100). On HTTP 429 bgsng waits for `Retry-After` (at most 60 seconds) and retries up to three times. Next-page links are followed only to the same scheme, host and port as the first request; a link elsewhere stops with an error rather than sending the token there.
+- **Paging:** one page by default. `--limit N` (1 or more) follows pages until N items, `--all` follows every page, `--per-page N` sets the page size (Bugsnag's maximum is 100). On HTTP 429 bgsng waits for `Retry-After` (at most 60 seconds) and retries up to three times. Next-page links are followed only to the same scheme, host and port as the first request; a link elsewhere stops with an error rather than sending the token there, and a link back to a page already fetched ends paging. `--dry-run` shows `per_page` as it would be sent.
 - **Output:** a table sized to the terminal, or key/value lines for a single object. `--json` prints the raw response body, so it suits `jq` and agents. `--verbose` prints paging details to stderr.
 - **Dry run:** `--dry-run` prints the request with the token masked and sends nothing. It needs no token, and it skips name lookups, so a name stays in the printed URL.
 

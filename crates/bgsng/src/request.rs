@@ -137,6 +137,14 @@ pub fn prepare(base_url: &str, op: &Operation, input: &CallInput) -> Result<Prep
                     flag_name(op, &p.name, Origin::Path)
                 ))
             })?;
+        // URL parsers collapse "." and ".." even when percent-encoded, which would
+        // turn DELETE /projects/P/errors/.. into DELETE /projects/P/.
+        if value == "." || value == ".." {
+            return Err(Error::Usage(format!(
+                "--{} cannot be {value:?}",
+                flag_name(op, &p.name, Origin::Path)
+            )));
+        }
         path = path.replace(&format!("{{{}}}", p.name), &encode(value, false));
     }
     let mut url = format!("{}{}", base_url.trim_end_matches('/'), path);
@@ -220,6 +228,23 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn dot_segments_in_path_values_are_rejected() {
+        for bad in [".", ".."] {
+            let input = CallInput {
+                path: path(&[("project_id", "abc"), ("error_id", bad)]),
+                ..Default::default()
+            };
+            let err = prepare("http://x", op("deleteErrorOnProject"), &input).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{bad}");
+        }
+        let input = CallInput {
+            path: path(&[("project_id", "abc"), ("error_id", "a.b")]),
+            ..Default::default()
+        };
+        assert!(prepare("http://x", op("deleteErrorOnProject"), &input).is_ok());
     }
 
     #[test]

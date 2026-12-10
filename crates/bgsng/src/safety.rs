@@ -26,15 +26,18 @@ pub const DESTRUCTIVE_IDS: &[&str] = &[
 const ERROR_UPDATE_IDS: &[&str] = &["updateErrorOnProject", "bulkUpdateErrors"];
 const DESTRUCTIVE_ERROR_OPS: &[&str] = &["delete", "discard"];
 
+/// Whether a body asks an error update to delete or discard.
+pub fn body_destroys(body: Option<&Value>) -> bool {
+    body.and_then(|b| b.get("operation"))
+        .and_then(Value::as_str)
+        .is_some_and(|o| DESTRUCTIVE_ERROR_OPS.contains(&o))
+}
+
 pub fn is_destructive(op: &Operation, body: Option<&Value>) -> bool {
     if op.method == Method::Delete || DESTRUCTIVE_IDS.contains(&op.id.as_str()) {
         return true;
     }
-    ERROR_UPDATE_IDS.contains(&op.id.as_str())
-        && body
-            .and_then(|b| b.get("operation"))
-            .and_then(Value::as_str)
-            .is_some_and(|o| DESTRUCTIVE_ERROR_OPS.contains(&o))
+    ERROR_UPDATE_IDS.contains(&op.id.as_str()) && body_destroys(body)
 }
 
 /// The spec operation a raw `bgsng api` request addresses, if any.

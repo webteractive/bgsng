@@ -22,7 +22,7 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn real() -> Ctx {
-        let env: HashMap<String, String> = std::env::vars().collect();
+        let env = utf8_env(std::env::vars_os());
         let config_path = env
             .get("BGSNG_CONFIG")
             .map(PathBuf::from)
@@ -62,6 +62,16 @@ impl Ctx {
             .map(String::as_str)
             .filter(|v| !v.is_empty())
     }
+}
+
+/// The environment, skipping variables whose name or value is not UTF-8 (none that
+/// bgsng reads), since std::env::vars() would panic on them.
+pub fn utf8_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> HashMap<String, String> {
+    vars.into_iter()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
 }
 
 /// Columns of the terminal on stdout, or None when stdout is not a terminal.

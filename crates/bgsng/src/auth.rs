@@ -17,6 +17,9 @@ pub enum TokenSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// `valid` is Some(true) when Bugsnag accepts the token, Some(false) when it rejects
+/// it, and None when there is no token or Bugsnag could not be reached (a token
+/// with `valid: None` means unreachable).
 pub struct StatusReport {
     pub source: Option<TokenSource>,
     pub valid: Option<bool>,
@@ -92,7 +95,11 @@ pub fn status(ctx: &Ctx, base_url: &str) -> StatusReport {
     match resolve_token(ctx) {
         Ok((token, source)) => StatusReport {
             source: Some(source),
-            valid: Some(validate(base_url, &token).is_ok()),
+            valid: match validate(base_url, &token) {
+                Ok(()) => Some(true),
+                Err(Error::Network(_)) => None,
+                Err(_) => Some(false),
+            },
             env_override: source == TokenSource::Env,
         },
         Err(_) => StatusReport {

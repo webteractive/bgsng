@@ -156,6 +156,24 @@ fn status_json(r: &StatusReport) -> Value {
     })
 }
 
+/// 0 when Bugsnag accepts the token, 6 when it could not be reached, else 3.
+fn status_exit(r: &StatusReport) -> i32 {
+    match (r.source, r.valid) {
+        (_, Some(true)) => 0,
+        (Some(_), None) => 6,
+        _ => 3,
+    }
+}
+
+fn valid_text(r: &StatusReport) -> &'static str {
+    match (r.source, r.valid) {
+        (_, Some(true)) => "yes",
+        (_, Some(false)) => "no: Bugsnag rejected it",
+        (Some(_), None) => "unknown: could not reach Bugsnag",
+        (None, None) => "-",
+    }
+}
+
 pub fn api(ctx: &mut Ctx, m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
     let raw_method = m.get_one::<String>("method").expect("required");
     let method = Method::parse(raw_method).ok_or_else(|| {
@@ -164,11 +182,15 @@ pub fn api(ctx: &mut Ctx, m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
         ))
     })?;
     let path = m.get_one::<String>("path").expect("required");
-    let path = if path.starts_with('/') {
-        path.clone()
-    } else {
-        format!("/{path}")
-    };
+    // Normalise before matching against the spec, so "//" or "x/../" cannot slip a
+    // destructive call past the template match. Dot segments are refused outright.
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.iter().any(|s| *s == "." || *s == "..") {
+        return Err(Error::Usage(format!(
+            "{path:?}: paths may not contain . or .. segments"
+        )));
+    }
+    let path = format!("/{}", segments.join("/"));
     let mut query = Vec::new();
     for kv in m.get_many::<String>("query").into_iter().flatten() {
         let (k, v) = kv
@@ -267,11 +289,7 @@ pub fn auth_cmd(ctx: &mut Ctx, m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
                         Some(TokenSource::Keychain) => "Keychain (bgsng/default)",
                         None => "none: run `bgsng auth login`",
                     },
-                    match r.valid {
-                        Some(true) => "yes",
-                        Some(false) => "no: Bugsnag rejected it or could not be reached",
-                        None => "-",
-                    }
+                    valid_text(&r)
                 );
                 if r.env_override {
                     t.push_str("BGSNG_TOKEN is set and overrides the Keychain token.\n");
@@ -279,7 +297,7 @@ pub fn auth_cmd(ctx: &mut Ctx, m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
                 t
             };
             emit(ctx, &text)?;
-            Ok(if r.valid == Some(true) { 0 } else { 3 })
+            Ok(status_exit(&r))
         }
         _ => Err(Error::Usage("see `bgsng auth --help`".into())),
     }
@@ -318,11 +336,7 @@ pub fn doctor(ctx: &mut Ctx, g: &GlobalOpts) -> Result<i32> {
                 Some(TokenSource::Keychain) => "Keychain (bgsng/default)",
                 None => "none: run `bgsng auth login`",
             },
-            match r.valid {
-                Some(true) => "yes",
-                Some(false) => "no",
-                None => "-",
-            }
+            valid_text(&r)
         );
         if r.env_override {
             t.push_str("note     BGSNG_TOKEN is set and overrides the Keychain token.\n");
@@ -332,5 +346,5 @@ pub fn doctor(ctx: &mut Ctx, g: &GlobalOpts) -> Result<i32> {
         t
     };
     emit(ctx, &text)?;
-    Ok(if ok { 0 } else { 3 })
+    Ok(status_exit(&r))
 }

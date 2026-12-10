@@ -14,6 +14,22 @@ use crate::{auth, client};
 
 use super::{GlobalOpts, emit, execute, fill_defaults, width};
 
+/// The shortcut flags of the combined groups. They apply only when no operation is
+/// given; clap's args_conflicts_with_subcommands would also reject global flags such
+/// as --json there, so the check is done by hand in `reject_shortcut_flags`.
+const GROUP_FLAGS: &[&str] = &["project", "status", "since", "filter", "org"];
+
+pub fn reject_shortcut_flags(group: &str, m: &ArgMatches) -> Result<()> {
+    for id in GROUP_FLAGS {
+        if matches!(m.try_contains_id(id), Ok(true)) {
+            return Err(Error::Usage(format!(
+                "--{id} belongs to `bgsng {group}` without an operation; give the operation its own flags (see `bgsng {group} <operation> --help`)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Groups whose bare form runs a shortcut.
 pub const COMBINED_GROUPS: &[&str] = &["errors", "projects"];
 pub const NAMES: &[&str] = &[
@@ -39,10 +55,7 @@ fn error_id_arg() -> Arg {
 /// Adds the shortcut flags to the `errors` and `projects` groups, so the group with
 /// no operation runs the shortcut.
 pub fn augment_group(cmd: Command) -> Command {
-    let cmd = cmd
-        .subcommand_required(false)
-        .arg_required_else_help(false)
-        .args_conflicts_with_subcommands(true);
+    let cmd = cmd.subcommand_required(false).arg_required_else_help(false);
     match cmd.get_name() {
         "errors" => cmd
             .override_usage("bgsng errors [--project P] [--status S] [--since 7d]\n       bgsng errors <OPERATION> [FLAGS]")

@@ -192,7 +192,11 @@ pub fn send_prepared(
 ) -> Result<()> {
     let destructive = match op {
         Some(op) => safety::is_destructive(op, req.body.as_ref()),
-        None => req.method == crate::spec::Method::Delete,
+        // A raw path no spec template matches: treat any DELETE, and any body that
+        // asks to delete or discard, as destructive.
+        None => {
+            req.method == crate::spec::Method::Delete || safety::body_destroys(req.body.as_ref())
+        }
     };
     if g.dry_run {
         let mut text = client::describe(req);
@@ -336,6 +340,9 @@ fn run_matched(ctx: &mut Ctx, matches: &ArgMatches, leaf: &ArgMatches) -> Result
                     "`bgsng {group}` needs an operation; see `bgsng {group} --help`"
                 )));
             };
+            if shortcuts::COMBINED_GROUPS.contains(&group) {
+                shortcuts::reject_shortcut_flags(group, sub)?;
+            }
             let op = generated::find_op(Registry::load(), group, command)
                 .ok_or_else(|| Error::Usage(format!("unknown operation {group} {command}")))?;
             let mut stdin = std::mem::replace(&mut ctx.stdin, Box::new(std::io::empty()));

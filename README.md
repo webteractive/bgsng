@@ -54,7 +54,7 @@ bgsng projects list-project-releases --project-id storefront --json
 
 Commands are grouped by the spec's tags: `current-user`, `errors`, `integrations`, `organizations`, `projects` and `scim`. Command names are the operation ids in kebab case, with short names for the common ones (`errors list`, `errors show`, `errors update`, `projects show`). Path and query parameters become flags. Body fields become flags too, or pass the whole body with `--body '{...}'`, `--body @file.json` or `--body -` (stdin).
 
-`errors` and `projects` work both ways. With no operation, `bgsng errors` runs the shortcut; `bgsng errors list` runs the spec operation.
+`errors` and `projects` work both ways. With no operation, `bgsng errors` runs the shortcut; `bgsng errors list` runs the spec operation. The shortcut flags (`--project`, `--status`, `--since`, `--filter`, `--org`) belong to the bare form only; global flags such as `--json` work in either position.
 
 For anything else there is the raw form, which gets the same safety checks:
 
@@ -66,13 +66,13 @@ bgsng api PATCH /projects/ID/errors/ID --body '{"operation":"fix"}'
 ## Filters, paging, output
 
 - **Filters:** `--filter error.status:eq:open` (repeatable) becomes Bugsnag's `filters[error.status][][type]=eq&filters[error.status][][value]=open`. Values may contain colons.
-- **Paging:** one page by default. `--limit N` follows pages until N items, `--all` follows every page, `--per-page N` sets the page size (Bugsnag's maximum is 100). On HTTP 429 bgsng waits for `Retry-After` (at most 60 seconds) and retries up to three times.
+- **Paging:** one page by default. `--limit N` follows pages until N items, `--all` follows every page, `--per-page N` sets the page size (Bugsnag's maximum is 100). On HTTP 429 bgsng waits for `Retry-After` (at most 60 seconds) and retries up to three times. Next-page links are followed only to the same scheme, host and port as the first request; a link elsewhere stops with an error rather than sending the token there.
 - **Output:** a table sized to the terminal, or key/value lines for a single object. `--json` prints the raw response body, so it suits `jq` and agents. `--verbose` prints paging details to stderr.
 - **Dry run:** `--dry-run` prints the request with the token masked and sends nothing. It needs no token, and it skips name lookups, so a name stays in the printed URL.
 
 ## Safety
 
-Destructive calls ask for confirmation at a terminal and need `--yes` otherwise. These are every `DELETE`, a fixed list of operations such as bulk updates and data deletion requests, and error updates whose operation is `delete` or `discard`. Without a terminal and without `--yes`, bgsng exits 5 and sends nothing. `bgsng api` matches its path against the spec, so a raw call is checked the same way.
+Destructive calls ask for confirmation at a terminal and need `--yes` otherwise. These are every `DELETE`, a fixed list of operations such as bulk updates and data deletion requests, and error updates whose operation is `delete` or `discard`. Without a terminal and without `--yes`, bgsng exits 5 and sends nothing. `bgsng api` normalises its path (dropping empty segments, refusing `.` and `..`) and matches it against the spec, so a raw call is checked the same way; a raw call no template matches is still treated as destructive when it is a `DELETE` or its body asks to delete or discard. Path values such as `--error-id` may not be `.` or `..`.
 
 Text from the API is shown with control and bidirectional characters escaped, so an error message cannot rewrite your terminal.
 
@@ -95,10 +95,10 @@ The file is `~/.config/bgsng/config.toml`, or the path in `BGSNG_CONFIG`. It hol
 | 0 | OK |
 | 1 | API error (4xx/5xx other than 401 and 429), or `config get` of an unset key |
 | 2 | Usage: bad flag, missing value, unknown or ambiguous name |
-| 3 | No token, or Bugsnag rejected it (401) |
+| 3 | No token, or Bugsnag rejected it (401); also `auth status` and `doctor` when the token is missing or rejected |
 | 4 | Still rate-limited after the retries |
 | 5 | Destructive call not confirmed |
-| 6 | Network failure |
+| 6 | Network failure, including `auth status` and `doctor` when Bugsnag cannot be reached |
 
 ## For agents and scripts
 

@@ -922,3 +922,105 @@ fn several_orgs_and_none_given_says_how_to_choose() {
         "{err}"
     );
 }
+
+// ---- Final review fixes ----
+
+#[test]
+fn api_unnormalized_paths_are_still_guarded() {
+    let server = MockServer::start();
+    let patch = server.mock(|when, then| {
+        when.method(PATCH);
+        then.status(200).json_body(json!({}));
+    });
+    let del = r#"{"operation":"delete"}"#;
+    let (code, _, err) = run_api(
+        &server,
+        &[
+            "bgsng",
+            "api",
+            "PATCH",
+            "/projects/p1//errors/e1",
+            "--body",
+            del,
+        ],
+    );
+    assert_eq!(code, 5, "{err}");
+    let (code, _, err) = run_api(
+        &server,
+        &[
+            "bgsng",
+            "api",
+            "PATCH",
+            "/projects/p1/errors/x/../e1",
+            "--body",
+            del,
+        ],
+    );
+    assert_eq!(code, 2, "{err}");
+    let (code, _, err) = run_api(
+        &server,
+        &[
+            "bgsng",
+            "api",
+            "PATCH",
+            "/not/a/spec/path",
+            "--body",
+            r#"{"operation":"discard"}"#,
+        ],
+    );
+    assert_eq!(code, 5, "{err}");
+    patch.assert_calls(0);
+}
+
+#[test]
+fn global_flags_work_between_group_and_operation() {
+    let server = MockServer::start();
+    errors_for(&server, PROJ);
+    let (code, out, err) = run_api(
+        &server,
+        &["bgsng", "errors", "--json", "list", "--project-id", PROJ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.trim_start().starts_with('['), "{out}");
+    let (code, _, err) = run_api(
+        &server,
+        &[
+            "bgsng",
+            "errors",
+            "--status",
+            "open",
+            "list",
+            "--project-id",
+            PROJ,
+        ],
+    );
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--status"), "{err}");
+}
+
+#[test]
+fn auth_status_network_failure_exits_6() {
+    let (mut ctx, cap) = Ctx::for_test();
+    ctx.env.insert("BGSNG_TOKEN".into(), TOKEN.into());
+    assert_eq!(
+        run_with(
+            &mut ctx,
+            &[
+                "bgsng",
+                "auth",
+                "status",
+                "--base-url",
+                "http://127.0.0.1:1"
+            ]
+        ),
+        6
+    );
+    assert_eq!(
+        run_with(
+            &mut ctx,
+            &["bgsng", "doctor", "--base-url", "http://127.0.0.1:1"]
+        ),
+        6
+    );
+    assert!(!cap.stdout().contains(TOKEN));
+}

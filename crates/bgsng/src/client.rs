@@ -89,6 +89,16 @@ impl Client {
             let Some(next) = resp.next_url.take() else {
                 break;
             };
+            if !same_origin(&url, &next) {
+                return Err(Error::Api {
+                    status: resp.status,
+                    message: format!(
+                        "Bugsnag's next-page link points at another host ({}); not sending the token there",
+                        self.scrub(&next)
+                    ),
+                    operation: operation.map(String::from),
+                });
+            }
             let more = self.send_one(Method::Get, &next, None, operation)?;
             resp.next_url = more.next_url;
             match more.body {
@@ -188,11 +198,16 @@ impl Client {
             }
             v.get("error").and_then(Value::as_str).map(String::from)
         });
-        let message = self.scrub(&from_json.unwrap_or_else(|| truncate(text.trim(), 200)));
-        let message = if message.is_empty() {
-            format!("HTTP {status}")
-        } else {
-            message
+        let message = match from_json {
+            Some(m) => self.scrub(&m),
+            None => {
+                let body = self.scrub(&truncate(text.trim(), 200));
+                if body.is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    format!("HTTP {status}: {body}")
+                }
+            }
         };
         match status {
             401 => Error::Auth(format!(
@@ -270,6 +285,15 @@ pub fn describe(req: &Prepared) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Pagination links are followed only to the scheme, host and port of the first
+/// request, so a tampered Link header cannot collect the token.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -506,12 +530,40 @@ mod tests {
             .send(&get(server.url("/h")), &PageOpts::default(), None)
             .unwrap_err();
         assert_eq!(err.exit_code(), 1);
-        assert!(err.message().starts_with("<html>"), "{err:?}");
+        assert!(err.message().starts_with("HTTP 502: <html>"), "{err:?}");
         assert!(
-            err.message().chars().count() <= 201,
+            err.message().chars().count() <= 211,
             "{}",
             err.message().len()
         );
+    }
+
+    #[test]
+    fn next_link_to_another_host_is_not_followed() {
+        let server = MockServer::start();
+        let port = server.port();
+        let elsewhere = server.mock(|when, then| {
+            when.path("/other");
+            then.status(200).json_body(json!([{"id": 2}]));
+        });
+        server.mock(|when, then| {
+            when.path("/first");
+            then.status(200)
+                .header(
+                    "Link",
+                    format!("<http://localhost:{port}/other>; rel=\"next\""),
+                )
+                .json_body(json!([{"id": 1}]));
+        });
+        let all = PageOpts {
+            all: true,
+            ..Default::default()
+        };
+        let err = client()
+            .send(&get(server.url("/first")), &all, None)
+            .unwrap_err();
+        assert!(err.message().contains("another host"), "{err:?}");
+        elsewhere.assert_calls(0);
     }
 
     #[test]

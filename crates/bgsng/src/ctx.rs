@@ -1,0 +1,86 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// Everything a command touches outside its own arguments. main.rs builds the real
+/// one; tests build one with captured output and no access to the real machine.
+pub struct Ctx {
+    pub env: HashMap<String, String>,
+    pub config_path: PathBuf,
+    pub out: Box<dyn Write>,
+    pub err: Box<dyn Write>,
+    pub stdin: Box<dyn Read>,
+}
+
+impl Ctx {
+    pub fn real() -> Ctx {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let config_path = env
+            .get("BGSNG_CONFIG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_config_path(&env));
+        Ctx {
+            env,
+            config_path,
+            out: Box::new(std::io::stdout()),
+            err: Box::new(std::io::stderr()),
+            stdin: Box::new(std::io::stdin()),
+        }
+    }
+
+    /// A context whose stdout and stderr are captured, with an empty environment and a
+    /// config path that does not exist.
+    pub fn for_test() -> (Ctx, Captured) {
+        let cap = Captured::default();
+        let ctx = Ctx {
+            env: HashMap::new(),
+            config_path: std::env::temp_dir().join("bgsng-test-no-config.toml"),
+            out: Box::new(cap.out.clone()),
+            err: Box::new(cap.err.clone()),
+            stdin: Box::new(std::io::empty()),
+        };
+        (ctx, cap)
+    }
+
+    pub fn env(&self, key: &str) -> Option<&str> {
+        self.env
+            .get(key)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+    }
+}
+
+fn default_config_path(env: &HashMap<String, String>) -> PathBuf {
+    let home = env.get("HOME").cloned().unwrap_or_else(|| ".".into());
+    PathBuf::from(home).join(".config/bgsng/config.toml")
+}
+
+/// A cloneable in-memory sink.
+#[derive(Clone, Default)]
+pub struct SharedBuf(pub Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Captured {
+    pub out: SharedBuf,
+    pub err: SharedBuf,
+}
+
+impl Captured {
+    pub fn stdout(&self) -> String {
+        String::from_utf8_lossy(&self.out.0.lock().unwrap()).into_owned()
+    }
+    pub fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.err.0.lock().unwrap()).into_owned()
+    }
+}

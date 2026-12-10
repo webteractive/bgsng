@@ -1,0 +1,15 @@
+use std::io::Write;
+
+pub mod cli;
+pub mod ctx;
+pub mod version;
+
+use ctx::Ctx;
+
+/// Runs bgsng with `args` (including argv[0]) and returns the exit code.
+pub fn run(args: Vec<String>, ctx: &mut Ctx) -> i32 {
+    let code = cli::dispatch(args, ctx);
+    let _ = ctx.out.flush();
+    let _ = ctx.err.flush();
+    code
+}

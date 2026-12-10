@@ -1,0 +1,30 @@
+[package]
+name = "bgsng"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "bgsng"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["string", "wrap_help"] }
+comfy-table = { version = "8.0.1", default-features = false }
+core-foundation = "0.10.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "native-tls"] }
+rpassword = "7.5.5"
+security-framework = "3.7.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+toml = "1.2.3"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+httpmock = "0.9.0"
+tempfile = "3.27.0"

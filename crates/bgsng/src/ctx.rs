@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::keychain::{Keychain, MemoryStore, SecretStore};
+use crate::safety::{Confirmer, FakeConfirmer, TerminalConfirmer};
 
 /// Everything a command touches outside its own arguments. main.rs builds the real
 /// one; tests build one with captured output and no access to the real machine.
@@ -14,6 +15,7 @@ pub struct Ctx {
     pub err: Box<dyn Write>,
     pub stdin: Box<dyn Read>,
     pub store: Box<dyn SecretStore>,
+    pub confirmer: Box<dyn Confirmer>,
 }
 
 impl Ctx {
@@ -30,6 +32,7 @@ impl Ctx {
             err: Box::new(std::io::stderr()),
             stdin: Box::new(std::io::stdin()),
             store: Box::new(Keychain),
+            confirmer: Box::new(TerminalConfirmer),
         }
     }
 
@@ -44,6 +47,7 @@ impl Ctx {
             err: Box::new(cap.err.clone()),
             stdin: Box::new(std::io::empty()),
             store: Box::new(MemoryStore::default()),
+            confirmer: Box::new(FakeConfirmer::new(None)),
         };
         (ctx, cap)
     }

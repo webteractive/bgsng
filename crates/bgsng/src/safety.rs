@@ -1,0 +1,232 @@
+//! Which calls cannot be undone, and the confirmation they need.
+
+use std::io::{BufRead, Write};
+
+use serde_json::Value;
+
+use crate::ctx::Ctx;
+use crate::error::{Error, Result};
+use crate::spec::{Method, Operation, Registry};
+
+/// Destructive operations whose method is not DELETE, or that the design names
+/// explicitly. A test checks each id still exists in the spec.
+pub const DESTRUCTIVE_IDS: &[&str] = &[
+    "revokeOrganizationApiKey",
+    "revokeOrganizationAuthToken",
+    "regenerateProjectApiKey",
+    "regenerateProjectUploadApiKey",
+    "organizationEventDataDeletions",
+    "organizationEventDataDeletionsConfirm",
+    "createProjectEventDataDeletion",
+    "confirmProjectEventDataDeletion",
+    "deleteAllErrorsInProject",
+];
+
+/// Error updates whose `operation` makes them destructive.
+const ERROR_UPDATE_IDS: &[&str] = &["updateErrorOnProject", "bulkUpdateErrors"];
+const DESTRUCTIVE_ERROR_OPS: &[&str] = &["delete", "discard"];
+
+pub fn is_destructive(op: &Operation, body: Option<&Value>) -> bool {
+    if op.method == Method::Delete || DESTRUCTIVE_IDS.contains(&op.id.as_str()) {
+        return true;
+    }
+    ERROR_UPDATE_IDS.contains(&op.id.as_str())
+        && body
+            .and_then(|b| b.get("operation"))
+            .and_then(Value::as_str)
+            .is_some_and(|o| DESTRUCTIVE_ERROR_OPS.contains(&o))
+}
+
+/// The spec operation a raw `bgsng api` request addresses, if any.
+/// Placeholders match any segment; when several templates match, the one with the
+/// most literal segments wins (bulk_invite over {id}).
+pub fn match_raw<'a>(reg: &'a Registry, method: Method, path: &str) -> Option<&'a Operation> {
+    let path = path.split('?').next().unwrap_or("");
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    reg.ops
+        .iter()
+        .filter(|op| op.method == method)
+        .filter_map(|op| {
+            let tpl: Vec<&str> = op.path.trim_matches('/').split('/').collect();
+            if tpl.len() != segs.len() {
+                return None;
+            }
+            let mut literal = 0;
+            for (t, s) in tpl.iter().zip(&segs) {
+                if t.starts_with('{') && t.ends_with('}') {
+                    if s.is_empty() {
+                        return None;
+                    }
+                } else if t == s {
+                    literal += 1;
+                } else {
+                    return None;
+                }
+            }
+            Some((literal, op))
+        })
+        .max_by_key(|(literal, _)| *literal)
+        .map(|(_, op)| op)
+}
+
+/// Ok when `yes`, or when a person at a terminal agrees. Otherwise NotConfirmed (exit 5).
+pub fn guard(ctx: &Ctx, what: &str, yes: bool) -> Result<()> {
+    if yes {
+        return Ok(());
+    }
+    if !ctx.confirmer.available() {
+        return Err(Error::NotConfirmed(format!(
+            "{what} cannot be undone; there is no terminal to confirm on, so pass --yes to go ahead"
+        )));
+    }
+    if ctx
+        .confirmer
+        .confirm(&format!("{what}. This cannot be undone. Continue?"))?
+    {
+        Ok(())
+    } else {
+        Err(Error::NotConfirmed(format!(
+            "{what}: not confirmed, nothing was sent"
+        )))
+    }
+}
+
+pub trait Confirmer {
+    fn available(&self) -> bool;
+    fn confirm(&self, question: &str) -> Result<bool>;
+}
+
+/// Asks on the controlling terminal. Unavailable when there is no /dev/tty.
+pub struct TerminalConfirmer;
+
+fn tty() -> Option<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()
+}
+
+impl Confirmer for TerminalConfirmer {
+    fn available(&self) -> bool {
+        tty().is_some()
+    }
+
+    fn confirm(&self, question: &str) -> Result<bool> {
+        let Some(tty) = tty() else { return Ok(false) };
+        let mut writer = tty.try_clone().map_err(|e| Error::Network(e.to_string()))?;
+        let _ = write!(writer, "{question} [y/N] ");
+        let _ = writer.flush();
+        let mut line = String::new();
+        std::io::BufReader::new(tty)
+            .read_line(&mut line)
+            .map_err(|e| Error::Network(e.to_string()))?;
+        Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+    }
+}
+
+/// `answer: None` means there is no terminal. Questions asked are recorded.
+pub struct FakeConfirmer {
+    pub answer: Option<bool>,
+    pub asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl FakeConfirmer {
+    pub fn new(answer: Option<bool>) -> FakeConfirmer {
+        FakeConfirmer {
+            answer,
+            asked: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Confirmer for FakeConfirmer {
+    fn available(&self) -> bool {
+        self.answer.is_some()
+    }
+    fn confirm(&self, question: &str) -> Result<bool> {
+        self.asked.lock().unwrap().push(question.to_string());
+        Ok(self.answer.unwrap_or(false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn reg() -> &'static Registry {
+        Registry::load()
+    }
+
+    fn op(id: &str) -> &'static Operation {
+        reg().get(id).unwrap()
+    }
+
+    #[test]
+    fn destructive_ids_exist_in_spec() {
+        for id in DESTRUCTIVE_IDS.iter().chain(ERROR_UPDATE_IDS) {
+            assert!(reg().get(id).is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn delete_methods_and_listed_ids_are_destructive() {
+        assert!(is_destructive(op("deleteProject"), None));
+        assert!(is_destructive(op("deleteComment"), None));
+        assert!(is_destructive(op("revokeOrganizationApiKey"), None));
+        assert!(is_destructive(op("confirmProjectEventDataDeletion"), None));
+        assert!(!is_destructive(op("listProjectErrors"), None));
+        assert!(!is_destructive(op("createCommentOnError"), None));
+    }
+
+    #[test]
+    fn error_update_delete_is_destructive_fix_is_not() {
+        let upd = op("updateErrorOnProject");
+        assert!(is_destructive(upd, Some(&json!({"operation": "delete"}))));
+        assert!(is_destructive(upd, Some(&json!({"operation": "discard"}))));
+        assert!(!is_destructive(upd, Some(&json!({"operation": "fix"}))));
+        assert!(is_destructive(
+            op("bulkUpdateErrors"),
+            Some(&json!({"operation": "delete"}))
+        ));
+    }
+
+    #[test]
+    fn raw_paths_match_spec_templates() {
+        let m = match_raw(reg(), Method::Patch, "/projects/p1/errors/e1?x=1").unwrap();
+        assert_eq!(m.id, "updateErrorOnProject");
+        assert!(is_destructive(m, Some(&json!({"operation": "delete"}))));
+        let bulk = match_raw(
+            reg(),
+            Method::Post,
+            "/organizations/o1/collaborators/bulk_invite",
+        )
+        .unwrap();
+        assert_eq!(bulk.id, "bulkInviteOrganizationCollaborators");
+        assert!(match_raw(reg(), Method::Get, "/nope/1").is_none());
+    }
+
+    #[test]
+    fn no_tty_no_yes_refuses_with_5() {
+        let (ctx, _) = Ctx::for_test();
+        let err = guard(&ctx, "Delete error e1", false).unwrap_err();
+        assert_eq!(err.exit_code(), 5);
+        assert!(err.message().contains("--yes"), "{err:?}");
+    }
+
+    #[test]
+    fn yes_skips_prompt_and_terminal_is_asked() {
+        let (mut ctx, _) = Ctx::for_test();
+        guard(&ctx, "Delete error e1", true).unwrap();
+        ctx.confirmer = Box::new(FakeConfirmer::new(Some(true)));
+        guard(&ctx, "Delete error e1", false).unwrap();
+        ctx.confirmer = Box::new(FakeConfirmer::new(Some(false)));
+        assert_eq!(
+            guard(&ctx, "Delete error e1", false)
+                .unwrap_err()
+                .exit_code(),
+            5
+        );
+    }
+}

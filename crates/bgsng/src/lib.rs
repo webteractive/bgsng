@@ -3,6 +3,7 @@ use std::io::Write;
 pub mod cli;
 pub mod ctx;
 pub mod error;
+pub mod names;
 pub mod secret;
 pub mod spec;
 pub mod version;

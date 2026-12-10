@@ -9,6 +9,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ADHOC=0
 [ "${1:-}" = "--adhoc" ] && ADHOC=1
 cd "$ROOT"
+use_private_paths "$ROOT"
 cargo build --release --locked -p bgsng
 mkdir -p dist
 cp target/release/bgsng dist/bgsng

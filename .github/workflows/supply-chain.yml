@@ -14,6 +14,8 @@ on:
     - cron: "17 6 * * 1"
   workflow_dispatch:
 
+# Read-only, and no secrets are used. Actions are pinned to commits, not tags, so
+# a moved tag cannot run new code with this job's token.
 permissions:
   contents: read
 
@@ -30,10 +32,14 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          # Otherwise the job token stays in .git/config for every later step,
+          # third-party actions included, and it can read this private repo.
+          persist-credentials: false
 
       - name: cargo deny
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check bans licenses sources
 
@@ -46,9 +52,13 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          # Otherwise the job token stays in .git/config for every later step,
+          # third-party actions included, and it can read this private repo.
+          persist-credentials: false
 
       - name: cargo deny
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories

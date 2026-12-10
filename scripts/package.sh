@@ -13,8 +13,11 @@ IDENTITY="$(resolve_identity)"
 xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1 \
   || die "notary keychain profile '$NOTARY_PROFILE' is missing or rejected; run: xcrun notarytool store-credentials $NOTARY_PROFILE"
 
+use_private_paths "$ROOT"
 cargo build --release --locked -p bgsng --target aarch64-apple-darwin
 BIN=target/aarch64-apple-darwin/release/bgsng
+# Nothing personal ships: no home path, username, git email or hostname.
+scripts/check-private.sh "$BIN" >/dev/null
 [ "$(lipo -archs "$BIN")" = "arm64" ] || die "expected an arm64 binary, got $(lipo -archs "$BIN")"
 codesign --force --timestamp --options runtime --identifier dev.webteractive.bgsng --sign "$IDENTITY" "$BIN"
 codesign --verify --strict "$BIN"

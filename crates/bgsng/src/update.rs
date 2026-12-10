@@ -14,6 +14,7 @@ pub const REPO: &str = "webteractive/bgsng";
 const GH: &str = "gh";
 const CODESIGN: &str = "/usr/bin/codesign";
 const SHASUM: &str = "/usr/bin/shasum";
+const IDENTIFIER: &str = "dev.webteractive.bgsng";
 const DEVELOPER_ID: &str = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
 
 /// What an external command printed and whether it succeeded.
@@ -219,8 +220,11 @@ pub fn self_update(runner: &dyn Runner, current: &str, exe: &Path, check: bool) 
             "checksum mismatch for {asset}; nothing was replaced"
         )));
     }
-    let requirement =
-        format!(r#"-R={DEVELOPER_ID} and certificate leaf[subject.OU] = "{old_team}""#);
+    // The identifier as well as the team: the same team signs other tools, and any of
+    // them published as a bgsng release would otherwise pass.
+    let requirement = format!(
+        r#"-R={DEVELOPER_ID} and identifier "{IDENTIFIER}" and certificate leaf[subject.OU] = "{old_team}""#
+    );
     let verified = run(
         runner,
         CODESIGN,
@@ -228,7 +232,27 @@ pub fn self_update(runner: &dyn Runner, current: &str, exe: &Path, check: bool) 
     )?;
     if !verified.ok {
         return Err(Error::Update(format!(
-            "the downloaded binary is not Developer ID signed by team {old_team}, or its signature is broken; nothing was replaced"
+            "the downloaded binary is not bgsng Developer ID signed by team {old_team}, or its signature is broken; nothing was replaced"
+        )));
+    }
+    // The signature says who built it, not which version: an older signed bgsng
+    // published under a newer tag would roll back. Running it is safe once verified.
+    let unreadable = |e: std::io::Error| Error::Update(format!("could not run the download: {e}"));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o700))
+            .map_err(unreadable)?;
+    }
+    let reported = run(runner, &new.to_string_lossy(), &["--version"])?;
+    let mut words = reported.stdout.split_whitespace();
+    let reported_version = match (words.next(), words.next()) {
+        (Some("bgsng"), Some(v)) if reported.ok => v.to_string(),
+        _ => String::new(),
+    };
+    if reported_version != show(latest) {
+        return Err(Error::Update(format!(
+            "the {tag} download reports version {reported_version:?}, not {}; nothing was replaced",
+            show(latest)
         )));
     }
 
@@ -282,6 +306,8 @@ mod tests {
         old_team: String,
         gh_missing: bool,
         download_symlink: bool,
+        /// What the downloaded binary says when run with --version.
+        new_version: String,
         calls: RefCell<Vec<String>>,
     }
 
@@ -295,6 +321,7 @@ mod tests {
                 old_team: "TEAM1".into(),
                 gh_missing: false,
                 download_symlink: false,
+                new_version: latest.trim_start_matches('v').into(),
                 calls: RefCell::new(Vec::new()),
             }
         }
@@ -376,6 +403,10 @@ mod tests {
                         ),
                     })
                 }
+                (bin, ["--version"]) if bin.contains("bgsng-update") => ok(&format!(
+                    "bgsng {} (abc1234, 2026-12-10)\n",
+                    self.new_version
+                )),
                 other => panic!("unexpected command {other:?}"),
             }
         }
@@ -571,5 +602,30 @@ mod tests {
         let err = self_update(&fake, "0.1.0", &exe, true).unwrap_err();
         assert!(err.message().contains("gh"), "{err:?}");
         assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn the_identifier_is_pinned_in_the_verified_requirement() {
+        let (_d, exe) = installed();
+        let fake = Fake::new("v0.2.0");
+        self_update(&fake, "0.1.0", &exe, false).unwrap();
+        assert!(
+            fake.called(r#"identifier "dev.webteractive.bgsng""#),
+            "{:?}",
+            fake.calls.borrow()
+        );
+    }
+
+    #[test]
+    fn a_binary_that_reports_another_version_is_refused() {
+        // An older signed bgsng published under a newer tag would roll back.
+        for reported in ["0.1.0", "0.2.1", "garbage"] {
+            let (_d, exe) = installed();
+            let mut fake = Fake::new("v0.2.0");
+            fake.new_version = reported.into();
+            let err = self_update(&fake, "0.1.0", &exe, false).unwrap_err();
+            assert!(err.message().contains("reports"), "{reported}: {err:?}");
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), "OLD");
+        }
     }
 }

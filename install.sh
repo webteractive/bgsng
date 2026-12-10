@@ -41,9 +41,12 @@ NEW="$TMP/$ASSET"
 # download is whole. The signature proves who built it: an intact Developer ID
 # signature, from the pinned team when there is one, checked by codesign itself.
 REQUIREMENT='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+# The identifier as well: the same team signs other tools, and any of them published
+# as a bgsng release would otherwise pass.
+REQUIREMENT="$REQUIREMENT and identifier \"dev.webteractive.bgsng\""
 [ -z "$TEAM" ] || REQUIREMENT="$REQUIREMENT and certificate leaf[subject.OU] = \"$TEAM\""
 /usr/bin/codesign --verify --strict -R="$REQUIREMENT" "$NEW" 2>/dev/null \
-  || die "the downloaded binary is not Developer ID signed${TEAM:+ by team $TEAM}, or its signature is broken"
+  || die "the downloaded binary is not bgsng Developer ID signed${TEAM:+ by team $TEAM}, or its signature is broken"
 if [ -z "$TEAM" ]; then
   INFO="$(/usr/bin/codesign -dv --verbose=2 "$NEW" 2>&1)"
   SIGNER="$(printf '%s\n' "$INFO" | sed -n 's/^Authority=//p' | head -1)"
@@ -53,10 +56,14 @@ if [ -z "$TEAM" ]; then
   read -r answer || answer=""
   case "$answer" in y|Y|yes|YES) ;; *) die "not installed" ;; esac
 fi
+# The signature says who built it, not which version: an older signed bgsng published
+# under a newer tag would roll back. It runs only once its signer is pinned or confirmed.
+chmod 755 "$NEW"
+REPORTED="$("$NEW" --version 2>/dev/null | awk 'NR==1 && $1=="bgsng" {print $2}')" || REPORTED=""
+[ "$REPORTED" = "$VERSION" ] || die "the $TAG download reports version '${REPORTED}', not $VERSION"
 mkdir -p "$HOME/.local/bin"
 # Through a temporary name, so a running bgsng is never overwritten in place.
 rm -f "$HOME/.local/bin/bgsng.new"
-chmod 755 "$NEW"
 mv "$NEW" "$HOME/.local/bin/bgsng.new"
 mv "$HOME/.local/bin/bgsng.new" "$HOME/.local/bin/bgsng"
 "$HOME/.local/bin/bgsng" --version

@@ -64,7 +64,7 @@ fn version_flag_and_subcommand_print_the_same_line() {
 fn errors_mock(server: &MockServer) -> httpmock::Mock<'_> {
     server.mock(|when, then| {
         when.method(GET)
-            .path("/projects/p1/errors")
+            .path("/projects/111111111111111111111111/errors")
             .header("Authorization", format!("token {TOKEN}"));
         then.status(200).json_body(json!([
             {"id": "e1", "error_class": "TypeError", "message": "boom", "status": "open", "events": 3, "users": 1, "last_seen": "2026-12-09"}
@@ -78,7 +78,14 @@ fn errors_list_json_roundtrip() {
     let m = errors_mock(&server);
     let (code, out, err) = run_api(
         &server,
-        &["bgsng", "errors", "list", "--project-id", "p1", "--json"],
+        &[
+            "bgsng",
+            "errors",
+            "list",
+            "--project-id",
+            "111111111111111111111111",
+            "--json",
+        ],
     );
     assert_eq!(code, 0, "{err}");
     m.assert_calls(1);
@@ -90,7 +97,16 @@ fn errors_list_json_roundtrip() {
 fn errors_list_human_table() {
     let server = MockServer::start();
     errors_mock(&server);
-    let (code, out, err) = run_api(&server, &["bgsng", "errors", "list", "--project-id", "p1"]);
+    let (code, out, err) = run_api(
+        &server,
+        &[
+            "bgsng",
+            "errors",
+            "list",
+            "--project-id",
+            "111111111111111111111111",
+        ],
+    );
     assert_eq!(code, 0, "{err}");
     assert!(
         out.contains("TypeError") && out.contains("error_class"),
@@ -104,7 +120,7 @@ fn query_flags_and_filters_reach_the_wire() {
     let server = MockServer::start();
     let m = server.mock(|when, then| {
         when.method(GET)
-            .path("/projects/p1/errors")
+            .path("/projects/111111111111111111111111/errors")
             .query_param("sort", "users")
             .query_param("filters[error.status][][value]", "open");
         then.status(200).json_body(json!([]));
@@ -116,7 +132,7 @@ fn query_flags_and_filters_reach_the_wire() {
             "errors",
             "list",
             "--project-id",
-            "p1",
+            "111111111111111111111111",
             "--sort",
             "users",
             "--filter",
@@ -134,7 +150,7 @@ fn bad_enum_value_is_usage() {
         "errors",
         "list",
         "--project-id",
-        "p1",
+        "111111111111111111111111",
         "--sort",
         "nope",
     ]);
@@ -147,11 +163,21 @@ fn dry_run_prints_request_without_token() {
     let m = errors_mock(&server);
     let (code, out, _) = run_api(
         &server,
-        &["bgsng", "errors", "list", "--project-id", "p1", "--dry-run"],
+        &[
+            "bgsng",
+            "errors",
+            "list",
+            "--project-id",
+            "111111111111111111111111",
+            "--dry-run",
+        ],
     );
     assert_eq!(code, 0);
     assert!(
-        out.contains(&format!("GET {}/projects/p1/errors", server.base_url())),
+        out.contains(&format!(
+            "GET {}/projects/111111111111111111111111/errors",
+            server.base_url()
+        )),
         "{out}"
     );
     assert!(out.contains("token ***"), "{out}");
@@ -163,7 +189,8 @@ fn dry_run_prints_request_without_token() {
 fn delete_without_yes_in_non_tty_exits_5() {
     let server = MockServer::start();
     let m = server.mock(|when, then| {
-        when.method(DELETE).path("/projects/p1/errors/e1");
+        when.method(DELETE)
+            .path("/projects/111111111111111111111111/errors/e1");
         then.status(204);
     });
     let (code, _, err) = run_api(
@@ -173,7 +200,7 @@ fn delete_without_yes_in_non_tty_exits_5() {
             "errors",
             "delete",
             "--project-id",
-            "p1",
+            "111111111111111111111111",
             "--error-id",
             "e1",
         ],
@@ -187,7 +214,7 @@ fn delete_without_yes_in_non_tty_exits_5() {
             "errors",
             "delete",
             "--project-id",
-            "p1",
+            "111111111111111111111111",
             "--error-id",
             "e1",
             "--yes",
@@ -202,7 +229,7 @@ fn body_flags_reach_the_wire() {
     let server = MockServer::start();
     let m = server.mock(|when, then| {
         when.method(PATCH)
-            .path("/projects/p1/errors/e1")
+            .path("/projects/111111111111111111111111/errors/e1")
             .json_body(json!({"operation": "fix"}));
         then.status(200)
             .json_body(json!({"id": "e1", "status": "fixed"}));
@@ -214,7 +241,7 @@ fn body_flags_reach_the_wire() {
             "errors",
             "update",
             "--project-id",
-            "p1",
+            "111111111111111111111111",
             "--error-id",
             "e1",
             "--operation",
@@ -240,7 +267,7 @@ fn missing_token_exits_3() {
         "errors",
         "list",
         "--project-id",
-        "p1",
+        "111111111111111111111111",
         "--base-url",
         "http://127.0.0.1:1",
     ]);
@@ -252,7 +279,7 @@ fn missing_token_exits_3() {
 fn api_404_json_error_on_stderr() {
     let server = MockServer::start();
     server.mock(|when, then| {
-        when.path("/projects/p1/errors/e9");
+        when.path("/projects/111111111111111111111111/errors/e9");
         then.status(404)
             .json_body(json!({"errors": ["Error not found"]}));
     });
@@ -263,7 +290,7 @@ fn api_404_json_error_on_stderr() {
             "errors",
             "show",
             "--project-id",
-            "p1",
+            "111111111111111111111111",
             "--error-id",
             "e9",
             "--json",
@@ -281,7 +308,7 @@ fn api_404_json_error_on_stderr() {
             "errors",
             "show",
             "--project-id",
-            "p1",
+            "111111111111111111111111",
             "--error-id",
             "e9",
         ],
@@ -314,7 +341,7 @@ fn broken_pipe_exits_quietly() {
             "errors",
             "list",
             "--project-id",
-            "p1",
+            "111111111111111111111111",
             "--json",
             "--base-url",
             &base,
@@ -350,13 +377,194 @@ fn every_group_help_renders() {
 fn alias_group_reaches_the_same_operation() {
     let server = MockServer::start();
     let m = server.mock(|when, then| {
-        when.method(GET).path("/organizations/o1/projects");
+        when.method(GET)
+            .path("/organizations/222222222222222222222222/projects");
         then.status(200).json_body(json!([]));
     });
     let (code, _, err) = run_api(
         &server,
-        &["bgsng", "current-user", "list", "--organization-id", "o1"],
+        &[
+            "bgsng",
+            "current-user",
+            "list",
+            "--organization-id",
+            "222222222222222222222222",
+        ],
     );
     assert_eq!(code, 0, "{err}");
     m.assert_calls(1);
+}
+
+// ---- Task 11: config defaults and name resolution ----
+
+const HEX: &str = "0123456789abcdef01234567";
+const SHOP: &str = "aaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn orgs_and_projects(server: &MockServer) -> httpmock::Mock<'_> {
+    let orgs = server.mock(|when, then| {
+        when.method(GET).path("/user/organizations");
+        then.status(200).json_body(json!([{"id": "o1", "name": "Acme", "slug": "acme"}, {"id": "o2", "name": "Web", "slug": "web"}]));
+    });
+    server.mock(|when, then| {
+        when.method(GET).path("/organizations/o1/projects");
+        then.status(200).json_body(json!([{"id": SHOP, "name": "Shop", "slug": "shop"}, {"id": "bbbbbbbbbbbbbbbbbbbbbbbb", "name": "Blog", "slug": "blog"}]));
+    });
+    server.mock(|when, then| {
+        when.method(GET).path("/organizations/o2/projects");
+        then.status(200).json_body(
+            json!([{"id": "cccccccccccccccccccccccc", "name": "Blog", "slug": "web-blog"}]),
+        );
+    });
+    orgs
+}
+
+fn errors_for<'a>(server: &'a MockServer, project: &str) -> httpmock::Mock<'a> {
+    let path = format!("/projects/{project}/errors");
+    server.mock(move |when, then| {
+        when.method(GET).path(path);
+        then.status(200).json_body(json!([]));
+    })
+}
+
+#[test]
+fn hex_id_skips_lookup() {
+    let server = MockServer::start();
+    let orgs = orgs_and_projects(&server);
+    let errs = errors_for(&server, HEX);
+    let (code, _, err) = run_api(&server, &["bgsng", "errors", "list", "--project-id", HEX]);
+    assert_eq!(code, 0, "{err}");
+    errs.assert_calls(1);
+    orgs.assert_calls(0);
+}
+
+#[test]
+fn name_resolves_across_orgs() {
+    let server = MockServer::start();
+    orgs_and_projects(&server);
+    let errs = errors_for(&server, SHOP);
+    let (code, _, err) = run_api(
+        &server,
+        &["bgsng", "errors", "list", "--project-id", "SHOP"],
+    );
+    assert_eq!(code, 0, "{err}");
+    errs.assert_calls(1);
+}
+
+#[test]
+fn ambiguous_name_lists_candidates_exit_2() {
+    let server = MockServer::start();
+    orgs_and_projects(&server);
+    let (code, _, err) = run_api(
+        &server,
+        &["bgsng", "errors", "list", "--project-id", "blog"],
+    );
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("bbbbbbbbbbbbbbbbbbbbbbbb") && err.contains("cccccccccccccccccccccccc"),
+        "{err}"
+    );
+    assert!(err.contains("Acme") && err.contains("Web"), "{err}");
+}
+
+#[test]
+fn missing_name_exit_2_with_hint() {
+    let server = MockServer::start();
+    orgs_and_projects(&server);
+    let (code, _, err) = run_api(
+        &server,
+        &["bgsng", "errors", "list", "--project-id", "nope"],
+    );
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("bgsng projects"), "{err}");
+}
+
+#[test]
+fn org_name_resolves() {
+    let server = MockServer::start();
+    orgs_and_projects(&server);
+    let teams = server.mock(|when, then| {
+        when.method(GET).path("/organizations/o2/teams");
+        then.status(200).json_body(json!([]));
+    });
+    let (code, _, err) = run_api(
+        &server,
+        &[
+            "bgsng",
+            "organizations",
+            "list-organization-teams",
+            "--organization-id",
+            "web",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    teams.assert_calls(1);
+}
+
+fn ctx_with_config(
+    server: &MockServer,
+    toml: &str,
+) -> (Ctx, bgsng::ctx::Captured, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, toml).unwrap();
+    let (mut ctx, cap) = Ctx::for_test();
+    ctx.config_path = path;
+    ctx.env.insert("BGSNG_TOKEN".into(), TOKEN.into());
+    ctx.env.insert("BGSNG_BASE_URL".into(), server.base_url());
+    (ctx, cap, dir)
+}
+
+#[test]
+fn config_default_project_used_when_flag_absent() {
+    let server = MockServer::start();
+    let errs = errors_for(&server, HEX);
+    let (mut ctx, cap, _dir) = ctx_with_config(&server, &format!("project = \"{HEX}\"\n"));
+    let code = run_with(&mut ctx, &["bgsng", "errors", "list"]);
+    assert_eq!(code, 0, "{}", cap.stderr());
+    errs.assert_calls(1);
+}
+
+#[test]
+fn env_project_beats_config() {
+    let server = MockServer::start();
+    let errs = errors_for(&server, SHOP);
+    let (mut ctx, cap, _dir) = ctx_with_config(&server, &format!("project = \"{HEX}\"\n"));
+    ctx.env.insert("BGSNG_PROJECT".into(), SHOP.into());
+    let code = run_with(&mut ctx, &["bgsng", "errors", "list"]);
+    assert_eq!(code, 0, "{}", cap.stderr());
+    errs.assert_calls(1);
+}
+
+#[test]
+fn config_base_url_is_used() {
+    let server = MockServer::start();
+    let errs = errors_for(&server, HEX);
+    let (mut ctx, cap, _dir) =
+        ctx_with_config(&server, &format!("base-url = \"{}\"\n", server.base_url()));
+    ctx.env.remove("BGSNG_BASE_URL");
+    let code = run_with(&mut ctx, &["bgsng", "errors", "list", "--project-id", HEX]);
+    assert_eq!(code, 0, "{}", cap.stderr());
+    errs.assert_calls(1);
+}
+
+#[test]
+fn config_set_get_unset_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested/config.toml");
+    let run_cfg = |args: &[&str]| {
+        let (mut ctx, cap) = Ctx::for_test();
+        ctx.config_path = path.clone();
+        let code = run_with(&mut ctx, args);
+        (code, cap.stdout(), cap.stderr())
+    };
+    assert_eq!(run_cfg(&["bgsng", "config", "set", "project", "shop"]).0, 0);
+    assert_eq!(run_cfg(&["bgsng", "config", "get", "project"]).1, "shop\n");
+    let (code, all, _) = run_cfg(&["bgsng", "config", "get"]);
+    assert_eq!(code, 0);
+    assert!(all.contains("project") && all.contains("shop"), "{all}");
+    assert_eq!(run_cfg(&["bgsng", "config", "unset", "project"]).0, 0);
+    let (code, out, _) = run_cfg(&["bgsng", "config", "get", "project"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    let (code, _, err) = run_cfg(&["bgsng", "config", "set", "token", "x"]);
+    assert_eq!(code, 2, "{err}");
 }

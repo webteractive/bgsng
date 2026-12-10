@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod generated;
 
 use std::io::Write;
@@ -6,10 +7,12 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::auth;
 use crate::client::{self, Client, PageOpts};
+use crate::config::Config;
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::render;
 use crate::request::{CallInput, Prepared, prepare};
+use crate::resolve;
 use crate::safety;
 use crate::spec::{Operation, Registry};
 use crate::version;
@@ -31,7 +34,8 @@ pub struct GlobalOpts {
 }
 
 impl GlobalOpts {
-    pub fn from_matches(ctx: &Ctx, m: &ArgMatches) -> GlobalOpts {
+    pub fn from_matches(ctx: &Ctx, m: &ArgMatches) -> Result<GlobalOpts> {
+        let config = Config::load(&ctx.config_path)?;
         let flag = |id: &str| {
             m.try_get_one::<bool>(id)
                 .ok()
@@ -45,8 +49,9 @@ impl GlobalOpts {
             .flatten()
             .cloned()
             .or_else(|| ctx.env("BGSNG_BASE_URL").map(String::from))
+            .or(config.base_url)
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-        GlobalOpts {
+        Ok(GlobalOpts {
             json: flag("json"),
             all: flag("all"),
             limit: m.try_get_one::<usize>("limit").ok().flatten().copied(),
@@ -55,7 +60,7 @@ impl GlobalOpts {
             yes: flag("yes"),
             verbose: flag("verbose"),
             base_url,
-        }
+        })
     }
 
     pub fn page(&self) -> PageOpts {
@@ -116,7 +121,8 @@ pub fn root() -> Command {
         )
         .version(version::line())
         .args(global_args())
-        .subcommand(Command::new("version").about("Print the version, commit and build date"));
+        .subcommand(Command::new("version").about("Print the version, commit and build date"))
+        .subcommand(admin::config_command());
     for group in generated::build_groups(Registry::load()) {
         cmd = cmd.subcommand(group);
     }
@@ -203,6 +209,46 @@ pub fn send_prepared(
     show(ctx, g, op.map(|o| o.id.as_str()), &resp)
 }
 
+/// Fills an omitted project_id / organization_id from BGSNG_PROJECT / BGSNG_ORG or
+/// the config file, and turns a name or slug into an id. Dry runs skip the lookup so
+/// they never need the token.
+pub fn fill_defaults(
+    ctx: &Ctx,
+    op: &Operation,
+    input: &mut CallInput,
+    g: &GlobalOpts,
+) -> Result<()> {
+    let config = Config::load(&ctx.config_path)?;
+    for name in generated::DEFAULTED {
+        if op.param(name).is_none() {
+            continue;
+        }
+        let (env_key, configured) = match *name {
+            "project_id" => ("BGSNG_PROJECT", config.project.clone()),
+            _ => ("BGSNG_ORG", config.org.clone()),
+        };
+        let value = input
+            .path
+            .get(*name)
+            .cloned()
+            .or_else(|| ctx.env(env_key).map(String::from))
+            .or(configured);
+        let Some(value) = value else { continue };
+        let value = if g.dry_run || resolve::looks_like_id(&value) {
+            value
+        } else {
+            let (token, _) = auth::resolve_token(ctx)?;
+            let client = Client::new(token);
+            match *name {
+                "project_id" => resolve::resolve_project(&client, &g.base_url, &value)?,
+                _ => resolve::resolve_org(&client, &g.base_url, &value)?,
+            }
+        };
+        input.path.insert(name.to_string(), value);
+    }
+    Ok(())
+}
+
 fn report(ctx: &mut Ctx, err: &Error, json: bool) -> i32 {
     if matches!(err, Error::BrokenPipe) {
         return 0;
@@ -249,15 +295,16 @@ pub fn dispatch(args: Vec<String>, ctx: &mut Ctx) -> i32 {
         )
     };
     match run_matched(ctx, &matches, &leaf) {
-        Ok(()) => 0,
+        Ok(code) => code,
         Err(e) => report(ctx, &e, json),
     }
 }
 
-fn run_matched(ctx: &mut Ctx, matches: &ArgMatches, leaf: &ArgMatches) -> Result<()> {
-    let g = GlobalOpts::from_matches(ctx, leaf);
+fn run_matched(ctx: &mut Ctx, matches: &ArgMatches, leaf: &ArgMatches) -> Result<i32> {
+    let g = GlobalOpts::from_matches(ctx, leaf)?;
     match matches.subcommand() {
-        Some(("version", _)) => emit(ctx, &format!("bgsng {}\n", version::line())),
+        Some(("version", _)) => emit(ctx, &format!("bgsng {}\n", version::line())).map(|_| 0),
+        Some(("config", sub)) => admin::config(ctx, sub),
         Some((group, sub)) => {
             let Some((command, op_m)) = sub.subcommand() else {
                 return Err(Error::Usage(format!(
@@ -269,12 +316,14 @@ fn run_matched(ctx: &mut Ctx, matches: &ArgMatches, leaf: &ArgMatches) -> Result
             let mut stdin = std::mem::replace(&mut ctx.stdin, Box::new(std::io::empty()));
             let input = generated::to_call_input(op, op_m, &mut stdin);
             ctx.stdin = stdin;
-            execute(ctx, op, &input?, &g)
+            let mut input = input?;
+            fill_defaults(ctx, op, &mut input, &g)?;
+            execute(ctx, op, &input, &g).map(|_| 0)
         }
         None => {
             let mut help = Vec::new();
             let _ = root().write_help(&mut help);
-            emit(ctx, &String::from_utf8_lossy(&help))
+            emit(ctx, &String::from_utf8_lossy(&help)).map(|_| 0)
         }
     }
 }

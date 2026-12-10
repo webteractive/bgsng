@@ -16,6 +16,10 @@ pub const ARG_QUERY: &str = "query";
 pub const ARG_BODY: &str = "body";
 pub const ARG_FILTER: &str = "filter";
 
+/// Path parameters that may be omitted and come from BGSNG_PROJECT / BGSNG_ORG or the
+/// config file, and that accept a name or slug as well as an id.
+pub const DEFAULTED: &[&str] = &["project_id", "organization_id"];
+
 /// One clap group per spec tag, each holding its operations and its aliased ones.
 pub fn build_groups(reg: &Registry) -> Vec<Command> {
     names::groups(reg)
@@ -129,7 +133,7 @@ pub fn op_command(op: &Operation) -> Command {
                 &p.kind,
                 p.default.as_ref(),
             ))
-            .required(p.location == ParamIn::Path)
+            .required(p.location == ParamIn::Path && !DEFAULTED.contains(&p.name.as_str()))
             .help_heading(if p.location == ParamIn::Path {
                 "Path"
             } else {

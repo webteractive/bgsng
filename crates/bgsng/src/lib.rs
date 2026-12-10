@@ -7,6 +7,7 @@ pub mod ctx;
 pub mod error;
 pub mod keychain;
 pub mod names;
+pub mod render;
 pub mod request;
 pub mod safety;
 pub mod secret;

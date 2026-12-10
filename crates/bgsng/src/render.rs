@@ -113,6 +113,26 @@ pub fn truncate(s: &str, max: usize) -> String {
     t
 }
 
+/// Text from Bugsnag made safe for a terminal. Error messages and metadata come from
+/// the apps that report to Bugsnag, so an escape sequence in one could rewrite the
+/// screen or the clipboard; control and bidi-override characters are shown as
+/// visible escapes, and line breaks and tabs become spaces.
+pub fn sanitize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// One line of text for a value: strings bare, everything else compact JSON.
 fn cell(v: &Value) -> String {
     let text = match v {
@@ -120,14 +140,17 @@ fn cell(v: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     };
-    text.replace(['\n', '\r', '\t'], " ")
+    sanitize(&text)
 }
 
 fn table(op_id: Option<&str>, items: &[Value], width: usize) -> String {
     let Some(sample) = items.iter().find_map(Value::as_object) else {
         return items.iter().map(|v| format!("{}\n", cell(v))).collect();
     };
-    let cols = columns_for(op_id, sample);
+    let cols: Vec<String> = columns_for(op_id, sample)
+        .iter()
+        .map(|c| sanitize(c))
+        .collect();
     let mut t = comfy_table::Table::new();
     t.load_style(comfy_table::presets::UTF8_HORIZONTAL_ONLY)
         .set_content_arrangement(comfy_table::ContentArrangement::Dynamic)
@@ -143,9 +166,11 @@ fn table(op_id: Option<&str>, items: &[Value], width: usize) -> String {
 }
 
 fn key_values(map: &Map<String, Value>, width: usize) -> String {
-    let key_w = map.keys().map(|k| k.chars().count()).max().unwrap_or(0);
+    let keys: Vec<String> = map.keys().map(|k| sanitize(k)).collect();
+    let key_w = keys.iter().map(|k| k.chars().count()).max().unwrap_or(0);
     let value_w = width.saturating_sub(key_w + 2).max(20);
-    map.iter()
+    keys.iter()
+        .zip(map.values())
         .map(|(k, v)| format!("{k:<key_w$}  {}\n", truncate(&cell(v), value_w)))
         .collect()
 }
@@ -265,6 +290,24 @@ mod tests {
         assert!(out.contains('…'), "{out}");
         assert_eq!(truncate("héllo", 3), "hé…");
         assert_eq!(truncate("héllo", 5), "héllo");
+    }
+
+    #[test]
+    fn control_and_bidi_characters_are_made_visible() {
+        let evil = "a\u{1b}[2Jb\u{7}c\u{9b}d\u{202e}e\u{2066}f\ng";
+        assert_eq!(
+            sanitize(evil),
+            "a\\u{1b}[2Jb\\u{7}c\\u{9b}d\\u{202e}e\\u{2066}f g"
+        );
+        let out = render_human(None, &resp(json!({"k\u{1b}]0;x\u{7}": evil})), 200);
+        assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+        assert!(!out.contains('\u{202e}'));
+        let table = render_human(
+            Some("listProjectErrors"),
+            &resp(json!([{"id": "e", "message": evil}])),
+            200,
+        );
+        assert!(!table.contains('\u{1b}'), "{table:?}");
     }
 
     #[test]

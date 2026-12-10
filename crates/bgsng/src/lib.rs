@@ -1,6 +1,7 @@
 use std::io::Write;
 
 pub mod cli;
+pub mod client;
 pub mod ctx;
 pub mod error;
 pub mod names;

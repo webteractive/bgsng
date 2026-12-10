@@ -37,6 +37,7 @@ const COLUMN_TABLE: &[(&str, &[&str])] = &[
         &["id", "name", "slug", "open_error_count"],
     ),
     ("listUserOrganizations", &["id", "name", "slug"]),
+    ("ops", &["group", "command", "method", "path", "summary"]),
 ];
 
 pub fn columns_for(op_id: Option<&str>, sample: &Map<String, Value>) -> Vec<String> {
@@ -165,7 +166,7 @@ fn table(op_id: Option<&str>, items: &[Value], width: usize) -> String {
     format!("{t}\n")
 }
 
-fn key_values(map: &Map<String, Value>, width: usize) -> String {
+pub fn key_values(map: &Map<String, Value>, width: usize) -> String {
     let keys: Vec<String> = map.keys().map(|k| sanitize(k)).collect();
     let key_w = keys.iter().map(|k| k.chars().count()).max().unwrap_or(0);
     let value_w = width.saturating_sub(key_w + 2).max(20);

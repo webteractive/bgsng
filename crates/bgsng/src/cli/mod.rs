@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod generated;
+pub mod shortcuts;
 
 use std::io::Write;
 
@@ -122,8 +123,15 @@ pub fn root() -> Command {
         .version(version::line())
         .args(global_args())
         .subcommand(Command::new("version").about("Print the version, commit and build date"))
-        .subcommand(admin::config_command());
+        .subcommand(admin::config_command())
+        .subcommands(admin::commands())
+        .subcommands(shortcuts::commands());
     for group in generated::build_groups(Registry::load()) {
+        let group = if shortcuts::COMBINED_GROUPS.contains(&group.get_name()) {
+            shortcuts::augment_group(group)
+        } else {
+            group
+        };
         cmd = cmd.subcommand(group);
     }
     cmd
@@ -138,7 +146,7 @@ pub fn emit(ctx: &mut Ctx, text: &str) -> Result<()> {
     }
 }
 
-fn width(ctx: &Ctx) -> usize {
+pub fn width(ctx: &Ctx) -> usize {
     ctx.env("COLUMNS")
         .and_then(|c| c.parse().ok())
         .unwrap_or(DEFAULT_WIDTH)
@@ -305,8 +313,16 @@ fn run_matched(ctx: &mut Ctx, matches: &ArgMatches, leaf: &ArgMatches) -> Result
     match matches.subcommand() {
         Some(("version", _)) => emit(ctx, &format!("bgsng {}\n", version::line())).map(|_| 0),
         Some(("config", sub)) => admin::config(ctx, sub),
+        Some(("api", sub)) => admin::api(ctx, sub, &g),
+        Some(("ops", sub)) => admin::ops(ctx, sub, &g),
+        Some(("auth", sub)) => admin::auth_cmd(ctx, sub, &g),
+        Some(("doctor", _)) => admin::doctor(ctx, &g),
+        Some((name, sub)) if shortcuts::NAMES.contains(&name) => shortcuts::run(ctx, name, sub, &g),
         Some((group, sub)) => {
             let Some((command, op_m)) = sub.subcommand() else {
+                if shortcuts::COMBINED_GROUPS.contains(&group) {
+                    return shortcuts::run_group_default(ctx, group, sub, &g);
+                }
                 return Err(Error::Usage(format!(
                     "`bgsng {group}` needs an operation; see `bgsng {group} --help`"
                 )));

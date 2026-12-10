@@ -1,12 +1,21 @@
-//! bgsng's own commands: config (and, from Task 12, api, ops, auth, doctor).
+//! bgsng's own commands: config, api, ops, auth and doctor.
 
 use clap::{Arg, ArgMatches, Command};
+use serde_json::{Value, json};
 
+use crate::auth::{self, StatusReport, TokenSource};
+use crate::client::Response;
 use crate::config::{Config, KEYS};
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
+use crate::names;
+use crate::render;
+use crate::request::{Prepared, QueryValue, encode_query, read_body_arg};
+use crate::safety;
+use crate::secret::Secret;
+use crate::spec::{Method, Registry};
 
-use super::emit;
+use super::{GlobalOpts, emit, send_prepared, show};
 
 pub fn config_command() -> Command {
     let key = || Arg::new("key").value_parser(KEYS.to_vec()).required(true);
@@ -68,4 +77,260 @@ pub fn config(ctx: &mut Ctx, m: &ArgMatches) -> Result<i32> {
         }
         _ => Err(Error::Usage("see `bgsng config --help`".into())),
     }
+}
+
+// ---- api, ops, auth, doctor ----
+
+pub fn commands() -> Vec<Command> {
+    vec![
+        Command::new("api")
+            .about("Send a raw request to any Data Access API path")
+            .arg(
+                Arg::new("method")
+                    .value_name("METHOD")
+                    .required(true)
+                    .help("GET, POST, PUT, PATCH or DELETE"),
+            )
+            .arg(
+                Arg::new("path")
+                    .value_name("PATH")
+                    .required(true)
+                    .help("e.g. /user/organizations"),
+            )
+            .arg(
+                Arg::new("query")
+                    .long("query")
+                    .value_name("KEY=VALUE")
+                    .action(clap::ArgAction::Append)
+                    .help("Query parameter (repeatable)"),
+            )
+            .arg(
+                Arg::new("body")
+                    .long("body")
+                    .value_name("JSON|@FILE|-")
+                    .help("Request body"),
+            ),
+        Command::new("ops")
+            .about("List every API operation and the command that runs it")
+            .arg(
+                Arg::new("search")
+                    .long("search")
+                    .value_name("TEXT")
+                    .help("Only operations whose id, command, path or summary contains TEXT"),
+            ),
+        Command::new("auth")
+            .about("Manage the Bugsnag token in the Keychain")
+            .subcommand_required(true)
+            .subcommand(
+                Command::new("login")
+                    .about("Validate a personal auth token and store it in the Keychain")
+                    .arg(
+                        Arg::new("from-env")
+                            .long("from-env")
+                            .action(clap::ArgAction::SetTrue)
+                            .help("Import BUGSNAG_AUTH_TOKEN from this shell instead of prompting"),
+                    ),
+            )
+            .subcommand(Command::new("logout").about("Remove the token from the Keychain"))
+            .subcommand(
+                Command::new("status")
+                    .about("Which token is in use and whether Bugsnag accepts it"),
+            ),
+        Command::new("doctor").about("Check the token, base URL, config and embedded spec"),
+    ]
+}
+
+fn source_name(s: Option<TokenSource>) -> &'static str {
+    match s {
+        Some(TokenSource::Env) => "env",
+        Some(TokenSource::Keychain) => "keychain",
+        None => "none",
+    }
+}
+
+fn status_json(r: &StatusReport) -> Value {
+    json!({
+        "source": r.source.map(|s| source_name(Some(s))),
+        "valid": r.valid,
+        "env_override": r.env_override,
+    })
+}
+
+pub fn api(ctx: &mut Ctx, m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
+    let raw_method = m.get_one::<String>("method").expect("required");
+    let method = Method::parse(raw_method).ok_or_else(|| {
+        Error::Usage(format!(
+            "{raw_method:?} is not one of GET, POST, PUT, PATCH, DELETE"
+        ))
+    })?;
+    let path = m.get_one::<String>("path").expect("required");
+    let path = if path.starts_with('/') {
+        path.clone()
+    } else {
+        format!("/{path}")
+    };
+    let mut query = Vec::new();
+    for kv in m.get_many::<String>("query").into_iter().flatten() {
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| Error::Usage(format!("--query takes KEY=VALUE, got {kv:?}")))?;
+        query.push((k.to_string(), QueryValue::Scalar(v.to_string())));
+    }
+    let body = match m.get_one::<String>("body") {
+        Some(raw) => {
+            let mut stdin = std::mem::replace(&mut ctx.stdin, Box::new(std::io::empty()));
+            let b = read_body_arg(raw, &mut stdin);
+            ctx.stdin = stdin;
+            Some(b?)
+        }
+        None => None,
+    };
+    let mut url = format!("{}{path}", g.base_url.trim_end_matches('/'));
+    let q = encode_query(&query, &[]);
+    if !q.is_empty() {
+        url.push(if url.contains('?') { '&' } else { '?' });
+        url.push_str(&q);
+    }
+    let req = Prepared { method, url, body };
+    let op = safety::match_raw(Registry::load(), method, &path);
+    send_prepared(ctx, &req, op, g).map(|_| 0)
+}
+
+pub fn ops(ctx: &mut Ctx, m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
+    let needle = m.get_one::<String>("search").map(|s| s.to_lowercase());
+    let rows: Vec<Value> = Registry::load()
+        .ops
+        .iter()
+        .map(|op| {
+            json!({
+                "group": names::group_of(op),
+                "command": names::command_name(op),
+                "operation_id": op.id,
+                "method": op.method.as_str(),
+                "path": op.path,
+                "summary": op.summary,
+                "destructive": safety::is_destructive(op, None),
+            })
+        })
+        .filter(|row| match &needle {
+            None => true,
+            Some(n) => ["operation_id", "command", "path", "summary"]
+                .iter()
+                .any(|k| {
+                    row[k]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(n.as_str())
+                }),
+        })
+        .collect();
+    let resp = Response {
+        status: 200,
+        body: Some(Value::Array(rows)),
+        total_count: None,
+        next_url: None,
+    };
+    show(ctx, g, Some("ops"), &resp).map(|_| 0)
+}
+
+pub fn auth_cmd(ctx: &mut Ctx, m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
+    match m.subcommand() {
+        Some(("login", sub)) => {
+            let from_env = sub.get_flag("from-env");
+            let prompt = || {
+                rpassword::prompt_password("Bugsnag personal auth token (input hidden): ")
+                    .map(Secret::new)
+                    .map_err(|e| Error::Usage(format!("could not read the token: {e}")))
+            };
+            auth::login(ctx, &g.base_url, from_env, &prompt)?;
+            emit(
+                ctx,
+                "Token validated and stored in the Keychain (service bgsng, account default).\n",
+            )?;
+            Ok(0)
+        }
+        Some(("logout", _)) => {
+            auth::logout(ctx)?;
+            emit(ctx, "Removed the bgsng token from the Keychain.\n")?;
+            Ok(0)
+        }
+        Some(("status", _)) => {
+            let r = auth::status(ctx, &g.base_url);
+            let text = if g.json {
+                format!("{}\n", status_json(&r))
+            } else {
+                let mut t = format!(
+                    "token  {}\nvalid  {}\n",
+                    match r.source {
+                        Some(TokenSource::Env) => "BGSNG_TOKEN (environment)",
+                        Some(TokenSource::Keychain) => "Keychain (bgsng/default)",
+                        None => "none: run `bgsng auth login`",
+                    },
+                    match r.valid {
+                        Some(true) => "yes",
+                        Some(false) => "no: Bugsnag rejected it or could not be reached",
+                        None => "-",
+                    }
+                );
+                if r.env_override {
+                    t.push_str("BGSNG_TOKEN is set and overrides the Keychain token.\n");
+                }
+                t
+            };
+            emit(ctx, &text)?;
+            Ok(if r.valid == Some(true) { 0 } else { 3 })
+        }
+        _ => Err(Error::Usage("see `bgsng auth --help`".into())),
+    }
+}
+
+pub fn doctor(ctx: &mut Ctx, g: &GlobalOpts) -> Result<i32> {
+    let r = auth::status(ctx, &g.base_url);
+    let config_found = ctx.config_path.exists();
+    let ops = Registry::load().ops.len();
+    let ok = r.valid == Some(true);
+    let text = if g.json {
+        format!(
+            "{}\n",
+            json!({
+                "version": crate::version::line(),
+                "base_url": g.base_url,
+                "config": {"path": ctx.config_path.display().to_string(), "found": config_found},
+                "spec_operations": ops,
+                "token": status_json(&r),
+                "ok": ok,
+            })
+        )
+    } else {
+        let mut t = format!(
+            "bgsng    {}\nbase url {}\nconfig   {} ({})\nspec     {ops} operations\ntoken    {}\nvalid    {}\n",
+            crate::version::line(),
+            g.base_url,
+            ctx.config_path.display(),
+            if config_found {
+                "found"
+            } else {
+                "not found, using defaults"
+            },
+            match r.source {
+                Some(TokenSource::Env) => "BGSNG_TOKEN (environment)",
+                Some(TokenSource::Keychain) => "Keychain (bgsng/default)",
+                None => "none: run `bgsng auth login`",
+            },
+            match r.valid {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "-",
+            }
+        );
+        if r.env_override {
+            t.push_str("note     BGSNG_TOKEN is set and overrides the Keychain token.\n");
+        }
+        t.push_str(render::AGENT_HINT);
+        t.push('\n');
+        t
+    };
+    emit(ctx, &text)?;
+    Ok(if ok { 0 } else { 3 })
 }

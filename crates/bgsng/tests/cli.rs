@@ -568,3 +568,323 @@ fn config_set_get_unset_roundtrip() {
     let (code, _, err) = run_cfg(&["bgsng", "config", "set", "token", "x"]);
     assert_eq!(code, 2, "{err}");
 }
+
+// ---- Task 12: shortcuts, api, ops, auth, doctor ----
+
+const PROJ: &str = "111111111111111111111111";
+
+#[test]
+fn errors_shortcut_builds_status_and_since_filters() {
+    let server = MockServer::start();
+    let m = server.mock(|when, then| {
+        when.method(GET)
+            .path(format!("/projects/{PROJ}/errors"))
+            .query_param("filters[error.status][][type]", "eq")
+            .query_param("filters[error.status][][value]", "open")
+            .query_param("filters[event.since][][value]", "7d");
+        then.status(200).json_body(json!([]));
+    });
+    let (code, out, err) = run_api(
+        &server,
+        &[
+            "bgsng",
+            "errors",
+            "--project",
+            PROJ,
+            "--status",
+            "open",
+            "--since",
+            "7d",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    m.assert_calls(1);
+    assert!(out.contains("No results"), "{out}");
+}
+
+#[test]
+fn errors_group_subcommand_still_works_and_help_shows_both() {
+    let server = MockServer::start();
+    let m = errors_for(&server, PROJ);
+    let (code, _, err) = run_api(&server, &["bgsng", "errors", "list", "--project-id", PROJ]);
+    assert_eq!(code, 0, "{err}");
+    m.assert_calls(1);
+    let (code, out, _) = run(&["bgsng", "errors", "--help"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("--status") && out.contains("list"), "{out}");
+}
+
+#[test]
+fn projects_shortcut_lists_an_orgs_projects() {
+    let server = MockServer::start();
+    orgs_and_projects(&server);
+    let (code, out, err) = run_api(&server, &["bgsng", "projects", "--org", "acme"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Shop") && out.contains("Blog"), "{out}");
+}
+
+#[test]
+fn orgs_shortcut() {
+    let server = MockServer::start();
+    orgs_and_projects(&server);
+    let (code, out, _) = run_api(&server, &["bgsng", "orgs"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("Acme"), "{out}");
+}
+
+#[test]
+fn error_shortcut_shows_latest_event() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET).path(format!("/projects/{PROJ}/errors/e1"));
+        then.status(200)
+            .json_body(json!({"id": "e1", "error_class": "TypeError", "status": "open"}));
+    });
+    server.mock(|when, then| {
+        when.method(GET).path("/errors/e1/latest_event");
+        then.status(200).json_body(json!({"id": "ev1", "context": "/checkout", "exceptions": [{"errorClass": "TypeError", "message": "x is undefined", "stacktrace": [{"file": "app.js", "lineNumber": 10, "method": "pay"}]}]}));
+    });
+    let (code, out, err) = run_api(&server, &["bgsng", "error", "e1", "--project", PROJ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("TypeError") && out.contains("Latest event") && out.contains("app.js:10"),
+        "{out}"
+    );
+    let (code, out, _) = run_api(
+        &server,
+        &["bgsng", "error", "e1", "--project", PROJ, "--json"],
+    );
+    assert_eq!(code, 0);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["error"]["id"], "e1");
+    assert_eq!(v["latest_event"]["id"], "ev1");
+}
+
+#[test]
+fn snooze_for_7d_builds_occurs_after() {
+    let server = MockServer::start();
+    let m = server.mock(|when, then| {
+        when.method(PATCH)
+            .path(format!("/projects/{PROJ}/errors/e1"))
+            .json_body(json!({"operation": "snooze", "reopen_rules": {"reopen_if": "occurs_after", "seconds": 604800}}));
+        then.status(200).json_body(json!({"id": "e1", "status": "snoozed"}));
+    });
+    let (code, _, err) = run_api(
+        &server,
+        &["bgsng", "snooze", "e1", "--project", PROJ, "--for", "7d"],
+    );
+    assert_eq!(code, 0, "{err}");
+    m.assert_calls(1);
+    let (code, _, _) = run_api(&server, &["bgsng", "snooze", "e1", "--project", PROJ]);
+    assert_eq!(code, 2, "snooze needs a reopen rule");
+}
+
+#[test]
+fn snooze_occurrence_rules() {
+    let server = MockServer::start();
+    let a = server.mock(|when, then| {
+        when.method(PATCH).json_body(json!({"operation": "snooze", "reopen_rules": {"reopen_if": "n_occurrences_in_m_hours", "occurrences": 10, "hours": 2}}));
+        then.status(200).json_body(json!({}));
+    });
+    let b = server.mock(|when, then| {
+        when.method(PATCH).json_body(json!({"operation": "snooze", "reopen_rules": {"reopen_if": "n_additional_users", "additional_users": 5}}));
+        then.status(200).json_body(json!({}));
+    });
+    run_api(
+        &server,
+        &[
+            "bgsng",
+            "snooze",
+            "e1",
+            "--project",
+            PROJ,
+            "--occurrences",
+            "10",
+            "--hours",
+            "2",
+        ],
+    );
+    run_api(
+        &server,
+        &["bgsng", "snooze", "e1", "--project", PROJ, "--users", "5"],
+    );
+    a.assert_calls(1);
+    b.assert_calls(1);
+}
+
+#[test]
+fn fix_shortcut_updates_status() {
+    let server = MockServer::start();
+    let m = server.mock(|when, then| {
+        when.method(PATCH)
+            .path(format!("/projects/{PROJ}/errors/e1"))
+            .json_body(json!({"operation": "fix"}));
+        then.status(200)
+            .json_body(json!({"id": "e1", "status": "fixed"}));
+    });
+    let (code, _, err) = run_api(&server, &["bgsng", "fix", "e1", "--project", PROJ]);
+    assert_eq!(code, 0, "{err}");
+    m.assert_calls(1);
+}
+
+#[test]
+fn comment_posts_message() {
+    let server = MockServer::start();
+    let m = server.mock(|when, then| {
+        when.method(httpmock::Method::POST)
+            .path(format!("/projects/{PROJ}/errors/e1/comments"))
+            .json_body(json!({"message": "Fixed in PR #9"}));
+        then.status(201)
+            .json_body(json!({"id": "c1", "message": "Fixed in PR #9"}));
+    });
+    let (code, _, err) = run_api(
+        &server,
+        &[
+            "bgsng",
+            "comment",
+            "e1",
+            "Fixed in PR #9",
+            "--project",
+            PROJ,
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    m.assert_calls(1);
+}
+
+#[test]
+fn api_raw_get_and_guarded_patch() {
+    let server = MockServer::start();
+    let get = server.mock(|when, then| {
+        when.method(GET)
+            .path("/user/organizations")
+            .query_param("admin", "true");
+        then.status(200).json_body(json!([{"id": "o1"}]));
+    });
+    let (code, out, err) = run_api(
+        &server,
+        &[
+            "bgsng",
+            "api",
+            "GET",
+            "/user/organizations",
+            "--query",
+            "admin=true",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    get.assert_calls(1);
+    assert!(out.contains("o1"));
+    let patch = server.mock(|when, then| {
+        when.method(PATCH).path("/projects/p/errors/e");
+        then.status(200).json_body(json!({}));
+    });
+    let (code, _, err) = run_api(
+        &server,
+        &[
+            "bgsng",
+            "api",
+            "PATCH",
+            "/projects/p/errors/e",
+            "--body",
+            r#"{"operation":"delete"}"#,
+        ],
+    );
+    assert_eq!(code, 5, "{err}");
+    patch.assert_calls(0);
+    let (code, _, err) = run_api(
+        &server,
+        &[
+            "bgsng",
+            "api",
+            "PATCH",
+            "/projects/p/errors/e",
+            "--body",
+            r#"{"operation":"fix"}"#,
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    patch.assert_calls(1);
+    let (code, _, _) = run(&["bgsng", "api", "BREW", "/x"]);
+    assert_eq!(code, 2);
+}
+
+#[test]
+fn ops_json_lists_141_rows() {
+    let (code, out, _) = run(&["bgsng", "ops", "--json"]);
+    assert_eq!(code, 0);
+    let v: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(v.len(), 141);
+    let row = v
+        .iter()
+        .find(|r| r["operation_id"] == "listProjectErrors")
+        .unwrap();
+    assert_eq!(row["group"], "errors");
+    assert_eq!(row["command"], "list");
+    assert_eq!(row["method"], "GET");
+    assert_eq!(row["destructive"], false);
+    let (code, out, _) = run(&["bgsng", "ops", "--search", "comment"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("createCommentOnError") || out.contains("comment"),
+        "{out}"
+    );
+    assert!(!out.contains("scim"), "{out}");
+}
+
+#[test]
+fn auth_status_and_login_from_env() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET)
+            .path("/user/organizations")
+            .header("Authorization", "token imported");
+        then.status(200).json_body(json!([]));
+    });
+    let (mut ctx, cap) = Ctx::for_test();
+    let base = server.base_url();
+    ctx.env
+        .insert("BUGSNAG_AUTH_TOKEN".into(), "imported".into());
+    assert_eq!(
+        run_with(&mut ctx, &["bgsng", "auth", "status", "--base-url", &base]),
+        3
+    );
+    assert_eq!(
+        run_with(
+            &mut ctx,
+            &["bgsng", "auth", "login", "--from-env", "--base-url", &base]
+        ),
+        0
+    );
+    assert_eq!(
+        run_with(
+            &mut ctx,
+            &["bgsng", "auth", "status", "--json", "--base-url", &base]
+        ),
+        0
+    );
+    let out = cap.stdout();
+    assert!(
+        out.contains(r#""source":"keychain""#) || out.contains(r#""source": "keychain""#),
+        "{out}"
+    );
+    assert!(!out.contains("imported") && !cap.stderr().contains("imported"));
+    assert_eq!(run_with(&mut ctx, &["bgsng", "auth", "logout"]), 0);
+    assert!(ctx.store.get().unwrap().is_none());
+}
+
+#[test]
+fn doctor_reports_without_token_value() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET).path("/user/organizations");
+        then.status(200).json_body(json!([]));
+    });
+    let (code, out, err) = run_api(&server, &["bgsng", "doctor"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("141") && out.contains("BGSNG_TOKEN"), "{out}");
+    assert!(!out.contains(TOKEN) && !err.contains(TOKEN));
+    let (code, _, _) = run(&["bgsng", "doctor", "--base-url", "http://127.0.0.1:1"]);
+    assert_eq!(code, 3);
+}

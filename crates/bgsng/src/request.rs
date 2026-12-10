@@ -1,0 +1,333 @@
+//! Turns an operation plus parsed arguments into a concrete request. No clap types,
+//! so the phase-2 MCP can build the same CallInput from tool arguments.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+
+use serde_json::{Map, Value};
+
+use crate::error::{Error, Result};
+use crate::names::{Origin, flag_name};
+use crate::spec::{Method, Operation};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryValue {
+    Scalar(String),
+    List(Vec<String>),
+    Json(Value),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilterSpec {
+    pub field: String,
+    pub kind: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CallInput {
+    pub path: BTreeMap<String, String>,
+    pub query: Vec<(String, QueryValue)>,
+    pub filters: Vec<FilterSpec>,
+    pub body: Option<Value>,
+    pub body_fields: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prepared {
+    pub method: Method,
+    pub url: String,
+    pub body: Option<Value>,
+}
+
+/// "error.status:eq:open". The value may itself contain colons (timestamps).
+pub fn parse_filter(s: &str) -> Result<FilterSpec> {
+    let mut parts = s.splitn(3, ':');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(field), Some(kind), Some(value)) if !field.is_empty() && !kind.is_empty() => {
+            Ok(FilterSpec {
+                field: field.into(),
+                kind: kind.into(),
+                value: value.into(),
+            })
+        }
+        _ => Err(Error::Usage(format!(
+            "--filter takes <field>:<type>:<value>, e.g. error.status:eq:open (got {s:?})"
+        ))),
+    }
+}
+
+/// Percent-encodes everything except unreserved characters. Keys additionally keep
+/// `[`, `]` and `.` literal, the way Bugsnag documents its filter parameters.
+fn encode(s: &str, is_key: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (is_key && matches!(b, b'[' | b']'));
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn scalar(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Rack-style nesting: objects become `key[child]`, arrays `key[]`.
+fn push_json(out: &mut Vec<(String, String)>, key: &str, v: &Value) {
+    match v {
+        Value::Object(map) => {
+            for (k, child) in map {
+                push_json(out, &format!("{key}[{k}]"), child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                push_json(out, &format!("{key}[]"), item);
+            }
+        }
+        other => out.push((key.to_string(), scalar(other))),
+    }
+}
+
+pub fn encode_query(pairs: &[(String, QueryValue)], filters: &[FilterSpec]) -> String {
+    let mut flat: Vec<(String, String)> = Vec::new();
+    for (k, v) in pairs {
+        match v {
+            QueryValue::Scalar(s) => flat.push((k.clone(), s.clone())),
+            QueryValue::List(items) => {
+                flat.extend(items.iter().map(|i| (format!("{k}[]"), i.clone())))
+            }
+            QueryValue::Json(j) => push_json(&mut flat, k, j),
+        }
+    }
+    for f in filters {
+        flat.push((format!("filters[{}][][type]", f.field), f.kind.clone()));
+        flat.push((format!("filters[{}][][value]", f.field), f.value.clone()));
+    }
+    flat.iter()
+        .map(|(k, v)| format!("{}={}", encode(k, true), encode(v, false)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+pub fn prepare(base_url: &str, op: &Operation, input: &CallInput) -> Result<Prepared> {
+    let mut path = op.path.clone();
+    for p in op
+        .params
+        .iter()
+        .filter(|p| p.location == crate::spec::ParamIn::Path)
+    {
+        let value = input
+            .path
+            .get(&p.name)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                Error::Usage(format!(
+                    "missing --{}",
+                    flag_name(op, &p.name, Origin::Path)
+                ))
+            })?;
+        path = path.replace(&format!("{{{}}}", p.name), &encode(value, false));
+    }
+    let mut url = format!("{}{}", base_url.trim_end_matches('/'), path);
+    let query = encode_query(&input.query, &input.filters);
+    if !query.is_empty() {
+        url.push('?');
+        url.push_str(&query);
+    }
+    Ok(Prepared {
+        method: op.method,
+        url,
+        body: build_body(op, input)?,
+    })
+}
+
+fn build_body(op: &Operation, input: &CallInput) -> Result<Option<Value>> {
+    if input.body.is_none() && input.body_fields.is_empty() {
+        if op.body_required {
+            return Err(Error::Usage(
+                "this operation needs a request body: pass the field flags or --body".into(),
+            ));
+        }
+        return Ok(None);
+    }
+    let mut body = match input.body.clone() {
+        None => Value::Object(Map::new()),
+        Some(v) => v,
+    };
+    if !input.body_fields.is_empty() {
+        let Value::Object(map) = &mut body else {
+            return Err(Error::Usage(
+                "--body must be a JSON object when field flags are also given".into(),
+            ));
+        };
+        for (k, v) in &input.body_fields {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+    if let (Value::Object(map), Some(fields)) = (&body, &op.body)
+        && let Some(missing) = fields
+            .iter()
+            .find(|f| f.required && !map.contains_key(&f.name))
+    {
+        return Err(Error::Usage(format!(
+            "missing --{}",
+            flag_name(op, &missing.name, Origin::Body)
+        )));
+    }
+    Ok(Some(body))
+}
+
+/// A --body argument: inline JSON, `@path` to read a file, or `-` for stdin.
+pub fn read_body_arg(arg: &str, stdin: &mut dyn Read) -> Result<Value> {
+    let text = if arg == "-" {
+        let mut s = String::new();
+        stdin
+            .read_to_string(&mut s)
+            .map_err(|e| Error::Usage(format!("could not read --body from stdin: {e}")))?;
+        s
+    } else if let Some(path) = arg.strip_prefix('@') {
+        std::fs::read_to_string(path)
+            .map_err(|e| Error::Usage(format!("could not read --body file {path}: {e}")))?
+    } else {
+        arg.to_string()
+    };
+    serde_json::from_str(&text).map_err(|e| Error::Usage(format!("--body is not valid JSON: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::Registry;
+    use serde_json::json;
+
+    fn op(id: &str) -> &'static Operation {
+        Registry::load().get(id).unwrap()
+    }
+
+    fn path(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn prepares_list_project_errors() {
+        let input = CallInput {
+            path: path(&[("project_id", "abc")]),
+            query: vec![("sort".into(), QueryValue::Scalar("first_seen".into()))],
+            filters: vec![parse_filter("error.status:eq:open").unwrap()],
+            ..Default::default()
+        };
+        let p = prepare("http://x/", op("listProjectErrors"), &input).unwrap();
+        assert_eq!(p.method, Method::Get);
+        assert_eq!(
+            p.url,
+            "http://x/projects/abc/errors?sort=first_seen&filters[error.status][][type]=eq&filters[error.status][][value]=open"
+        );
+        assert_eq!(p.body, None);
+    }
+
+    #[test]
+    fn filter_value_with_colons() {
+        let f = parse_filter("event.since:eq:2026-12-01T00:00:00Z").unwrap();
+        assert_eq!(f.field, "event.since");
+        assert_eq!(f.kind, "eq");
+        assert_eq!(f.value, "2026-12-01T00:00:00Z");
+        assert_eq!(
+            encode_query(&[], &[f]),
+            "filters[event.since][][type]=eq&filters[event.since][][value]=2026-12-01T00%3A00%3A00Z"
+        );
+        assert!(matches!(parse_filter("error.status"), Err(Error::Usage(_))));
+    }
+
+    #[test]
+    fn values_are_percent_encoded_and_lists_repeat() {
+        let q = vec![
+            ("q".to_string(), QueryValue::Scalar("a b&c=d".into())),
+            (
+                "ids".to_string(),
+                QueryValue::List(vec!["1".into(), "2".into()]),
+            ),
+        ];
+        assert_eq!(encode_query(&q, &[]), "q=a%20b%26c%3Dd&ids[]=1&ids[]=2");
+    }
+
+    #[test]
+    fn json_query_objects_use_bracket_encoding() {
+        let filters = json!({"error.status": [{"type": "eq", "value": "open"}]});
+        let q = vec![("filters".to_string(), QueryValue::Json(filters))];
+        assert_eq!(
+            encode_query(&q, &[]),
+            "filters[error.status][][type]=eq&filters[error.status][][value]=open"
+        );
+    }
+
+    #[test]
+    fn body_fields_override_body() {
+        let mut fields = Map::new();
+        fields.insert("operation".into(), json!("fix"));
+        let input = CallInput {
+            path: path(&[("project_id", "p"), ("error_id", "e")]),
+            body: Some(json!({"operation": "open", "x": 1})),
+            body_fields: fields,
+            ..Default::default()
+        };
+        let p = prepare("http://x", op("updateErrorOnProject"), &input).unwrap();
+        assert_eq!(p.method, Method::Patch);
+        assert_eq!(p.url, "http://x/projects/p/errors/e");
+        assert_eq!(p.body, Some(json!({"operation": "fix", "x": 1})));
+    }
+
+    #[test]
+    fn missing_required_path_param_is_usage() {
+        let err = prepare("http://x", op("listProjectErrors"), &CallInput::default()).unwrap_err();
+        assert!(
+            matches!(&err, Error::Usage(m) if m.contains("--project-id")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn path_values_are_encoded() {
+        let input = CallInput {
+            path: path(&[("project_id", "a/b")]),
+            ..Default::default()
+        };
+        let p = prepare("http://x", op("getProject"), &input).unwrap();
+        assert_eq!(p.url, "http://x/projects/a%2Fb");
+    }
+
+    #[test]
+    fn read_body_from_inline_file_and_stdin() {
+        let mut empty = std::io::empty();
+        assert_eq!(
+            read_body_arg(r#"{"a":1}"#, &mut empty).unwrap(),
+            json!({"a": 1})
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("b.json");
+        std::fs::write(&file, r#"{"b":2}"#).unwrap();
+        assert_eq!(
+            read_body_arg(&format!("@{}", file.display()), &mut empty).unwrap(),
+            json!({"b": 2})
+        );
+        let mut stdin = std::io::Cursor::new(br#"{"c":3}"#.to_vec());
+        assert_eq!(read_body_arg("-", &mut stdin).unwrap(), json!({"c": 3}));
+        assert!(matches!(
+            read_body_arg("{nope", &mut empty),
+            Err(Error::Usage(_))
+        ));
+    }
+}

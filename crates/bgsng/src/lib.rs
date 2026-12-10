@@ -4,6 +4,7 @@ pub mod cli;
 pub mod ctx;
 pub mod error;
 pub mod names;
+pub mod request;
 pub mod secret;
 pub mod spec;
 pub mod version;

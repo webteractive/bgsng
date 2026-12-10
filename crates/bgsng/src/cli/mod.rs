@@ -1,14 +1,218 @@
-use clap::Command;
+pub mod generated;
+
 use std::io::Write;
 
+use clap::{Arg, ArgAction, ArgMatches, Command};
+
+use crate::auth;
+use crate::client::{self, Client, PageOpts};
 use crate::ctx::Ctx;
+use crate::error::{Error, Result};
+use crate::render;
+use crate::request::{CallInput, Prepared, prepare};
+use crate::safety;
+use crate::spec::{Operation, Registry};
 use crate::version;
 
+pub const DEFAULT_BASE_URL: &str = "https://api.bugsnag.com";
+const DEFAULT_WIDTH: usize = 100;
+
+/// Flags every command accepts.
+#[derive(Debug, Clone, Default)]
+pub struct GlobalOpts {
+    pub json: bool,
+    pub all: bool,
+    pub limit: Option<usize>,
+    pub per_page: Option<u32>,
+    pub dry_run: bool,
+    pub yes: bool,
+    pub verbose: bool,
+    pub base_url: String,
+}
+
+impl GlobalOpts {
+    pub fn from_matches(ctx: &Ctx, m: &ArgMatches) -> GlobalOpts {
+        let flag = |id: &str| {
+            m.try_get_one::<bool>(id)
+                .ok()
+                .flatten()
+                .copied()
+                .unwrap_or(false)
+        };
+        let base_url = m
+            .try_get_one::<String>("base-url")
+            .ok()
+            .flatten()
+            .cloned()
+            .or_else(|| ctx.env("BGSNG_BASE_URL").map(String::from))
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        GlobalOpts {
+            json: flag("json"),
+            all: flag("all"),
+            limit: m.try_get_one::<usize>("limit").ok().flatten().copied(),
+            per_page: m.try_get_one::<u32>("per-page").ok().flatten().copied(),
+            dry_run: flag("dry-run"),
+            yes: flag("yes"),
+            verbose: flag("verbose"),
+            base_url,
+        }
+    }
+
+    pub fn page(&self) -> PageOpts {
+        PageOpts {
+            all: self.all,
+            limit: self.limit,
+            per_page: self.per_page,
+        }
+    }
+}
+
+fn global_args() -> Vec<Arg> {
+    let flag = |id: &'static str, help: &'static str| {
+        Arg::new(id)
+            .long(id)
+            .action(ArgAction::SetTrue)
+            .global(true)
+            .help(help)
+            .help_heading("Global")
+    };
+    vec![
+        flag(
+            "json",
+            "Print the response body as JSON, for agents and scripts",
+        ),
+        flag("all", "Follow every page of results"),
+        Arg::new("limit")
+            .long("limit")
+            .value_name("N")
+            .value_parser(clap::value_parser!(usize))
+            .global(true)
+            .help("Stop after N items, fetching more pages if needed")
+            .help_heading("Global"),
+        Arg::new("per-page")
+            .long("per-page")
+            .value_name("N")
+            .value_parser(clap::value_parser!(u32).range(1..=100))
+            .global(true)
+            .help("Items per page (Bugsnag's maximum is 100)")
+            .help_heading("Global"),
+        flag("dry-run", "Print the request instead of sending it"),
+        flag("yes", "Skip the confirmation a destructive call asks for").short('y'),
+        flag("verbose", "Print paging details to stderr"),
+        Arg::new("base-url")
+            .long("base-url")
+            .value_name("URL")
+            .global(true)
+            .help("API base URL [default: https://api.bugsnag.com, or BGSNG_BASE_URL]")
+            .help_heading("Global"),
+    ]
+}
+
 pub fn root() -> Command {
-    Command::new("bgsng")
+    let mut cmd = Command::new("bgsng")
         .about("Bugsnag Data Access API from the terminal")
+        .after_help(
+            "For agents and scripts: add --json to any command. `bgsng ops` lists every operation.",
+        )
         .version(version::line())
-        .subcommand(Command::new("version").about("Print the version, commit and build date"))
+        .args(global_args())
+        .subcommand(Command::new("version").about("Print the version, commit and build date"));
+    for group in generated::build_groups(Registry::load()) {
+        cmd = cmd.subcommand(group);
+    }
+    cmd
+}
+
+/// Writes to stdout; a closed pipe (`| head`) is not an error worth reporting.
+pub fn emit(ctx: &mut Ctx, text: &str) -> Result<()> {
+    match ctx.out.write_all(text.as_bytes()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Err(Error::BrokenPipe),
+        Err(e) => Err(Error::Network(format!("could not write output: {e}"))),
+        Ok(()) => Ok(()),
+    }
+}
+
+fn width(ctx: &Ctx) -> usize {
+    ctx.env("COLUMNS")
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(DEFAULT_WIDTH)
+}
+
+/// Prints a response the way the global flags ask for.
+pub fn show(
+    ctx: &mut Ctx,
+    g: &GlobalOpts,
+    op_id: Option<&str>,
+    resp: &client::Response,
+) -> Result<()> {
+    if g.verbose {
+        let _ = writeln!(
+            ctx.err,
+            "status: {}  total: {}  next: {}",
+            resp.status,
+            resp.total_count.map_or("-".into(), |t| t.to_string()),
+            resp.next_url.as_deref().unwrap_or("-")
+        );
+    }
+    let text = if g.json {
+        render::render_json(resp)
+    } else {
+        render::render_human(op_id, resp, width(ctx))
+    };
+    emit(ctx, &text)
+}
+
+/// Prepares, guards, sends and prints one spec operation.
+pub fn execute(ctx: &mut Ctx, op: &Operation, input: &CallInput, g: &GlobalOpts) -> Result<()> {
+    let req = prepare(&g.base_url, op, input)?;
+    send_prepared(ctx, &req, Some(op), g)
+}
+
+/// The shared tail of generated commands, shortcuts and `bgsng api`.
+pub fn send_prepared(
+    ctx: &mut Ctx,
+    req: &Prepared,
+    op: Option<&Operation>,
+    g: &GlobalOpts,
+) -> Result<()> {
+    let destructive = match op {
+        Some(op) => safety::is_destructive(op, req.body.as_ref()),
+        None => req.method == crate::spec::Method::Delete,
+    };
+    if g.dry_run {
+        let mut text = client::describe(req);
+        if destructive {
+            text.push_str("\n(destructive: would ask for confirmation unless --yes)\n");
+        }
+        return emit(ctx, &text);
+    }
+    if destructive {
+        let label = op.map(|o| format!(" ({})", o.id)).unwrap_or_default();
+        let path = req
+            .url
+            .strip_prefix(g.base_url.trim_end_matches('/'))
+            .unwrap_or(&req.url);
+        safety::guard(
+            ctx,
+            &format!("{} {path}{label}", req.method.as_str()),
+            g.yes,
+        )?;
+    }
+    let (token, _) = auth::resolve_token(ctx)?;
+    let resp = Client::new(token).send(req, &g.page(), op.map(|o| o.id.as_str()))?;
+    show(ctx, g, op.map(|o| o.id.as_str()), &resp)
+}
+
+fn report(ctx: &mut Ctx, err: &Error, json: bool) -> i32 {
+    if matches!(err, Error::BrokenPipe) {
+        return 0;
+    }
+    if json {
+        let _ = writeln!(ctx.err, "{}", err.to_json());
+    } else {
+        let _ = writeln!(ctx.err, "error: {}", render::sanitize(err.message()));
+    }
+    err.exit_code()
 }
 
 /// Parses and dispatches. Returns the process exit code.
@@ -30,14 +234,47 @@ pub fn dispatch(args: Vec<String>, ctx: &mut Ctx) -> i32 {
             };
         }
     };
-    match matches.subcommand() {
-        Some(("version", _)) => {
-            let _ = writeln!(ctx.out, "bgsng {}", version::line());
-            0
+    let (leaf, json) = {
+        let mut m = &matches;
+        while let Some((_, sub)) = m.subcommand() {
+            m = sub;
         }
-        _ => {
-            let _ = root().write_help(&mut ctx.out);
-            0
+        (
+            m.clone(),
+            m.try_get_one::<bool>("json")
+                .ok()
+                .flatten()
+                .copied()
+                .unwrap_or(false),
+        )
+    };
+    match run_matched(ctx, &matches, &leaf) {
+        Ok(()) => 0,
+        Err(e) => report(ctx, &e, json),
+    }
+}
+
+fn run_matched(ctx: &mut Ctx, matches: &ArgMatches, leaf: &ArgMatches) -> Result<()> {
+    let g = GlobalOpts::from_matches(ctx, leaf);
+    match matches.subcommand() {
+        Some(("version", _)) => emit(ctx, &format!("bgsng {}\n", version::line())),
+        Some((group, sub)) => {
+            let Some((command, op_m)) = sub.subcommand() else {
+                return Err(Error::Usage(format!(
+                    "`bgsng {group}` needs an operation; see `bgsng {group} --help`"
+                )));
+            };
+            let op = generated::find_op(Registry::load(), group, command)
+                .ok_or_else(|| Error::Usage(format!("unknown operation {group} {command}")))?;
+            let mut stdin = std::mem::replace(&mut ctx.stdin, Box::new(std::io::empty()));
+            let input = generated::to_call_input(op, op_m, &mut stdin);
+            ctx.stdin = stdin;
+            execute(ctx, op, &input?, &g)
+        }
+        None => {
+            let mut help = Vec::new();
+            let _ = root().write_help(&mut help);
+            emit(ctx, &String::from_utf8_lossy(&help))
         }
     }
 }

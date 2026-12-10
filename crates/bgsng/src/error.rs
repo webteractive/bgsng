@@ -18,6 +18,8 @@ pub enum Error {
     RateLimited(String),
     NotConfirmed(String),
     Network(String),
+    /// stdout was closed by the reader (`| head`); ends quietly with exit 0.
+    BrokenPipe,
 }
 
 impl Error {
@@ -30,6 +32,7 @@ impl Error {
             Error::RateLimited(_) => 4,
             Error::NotConfirmed(_) => 5,
             Error::Network(_) => 6,
+            Error::BrokenPipe => 0,
         }
     }
 
@@ -41,6 +44,7 @@ impl Error {
             | Error::RateLimited(m)
             | Error::NotConfirmed(m)
             | Error::Network(m) => m,
+            Error::BrokenPipe => "output closed",
         }
     }
 
@@ -87,6 +91,7 @@ mod tests {
         assert_eq!(Error::RateLimited("x".into()).exit_code(), 4);
         assert_eq!(Error::NotConfirmed("x".into()).exit_code(), 5);
         assert_eq!(Error::Network("x".into()).exit_code(), 6);
+        assert_eq!(Error::BrokenPipe.exit_code(), 0);
     }
 
     #[test]

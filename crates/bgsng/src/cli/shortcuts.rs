@@ -252,26 +252,39 @@ pub fn run(ctx: &mut Ctx, name: &str, m: &ArgMatches, g: &GlobalOpts) -> Result<
     }
 }
 
-/// One line describing where an event's first exception was thrown.
+/// The event's first exception and where it was thrown: the first in-project frame,
+/// else the top frame. The v2 API uses snake_case keys.
 fn event_summary(ev: &Value) -> Value {
     let exc = ev.pointer("/exceptions/0");
-    let class = exc
-        .and_then(|e| e.get("errorClass"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let message = exc
-        .and_then(|e| e.get("message"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let frame = exc.and_then(|e| e.pointer("/stacktrace/0"));
+    let text = |v: Option<&Value>, key: &str| {
+        v.and_then(|v| v.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let class = text(exc, "error_class");
+    let message = text(exc, "message");
+    let frames = exc
+        .and_then(|e| e.get("stacktrace"))
+        .and_then(Value::as_array);
+    let frame = frames.and_then(|f| {
+        f.iter()
+            .find(|fr| fr.get("in_project").and_then(Value::as_bool) == Some(true))
+            .or_else(|| f.first())
+    });
     let at = frame.map(|f| {
-        let file = f.get("file").and_then(Value::as_str).unwrap_or("?");
         let line = f
-            .get("lineNumber")
+            .get("line_number")
+            .filter(|l| !l.is_null())
             .map(|l| l.to_string())
             .unwrap_or_else(|| "?".into());
-        let method = f.get("method").and_then(Value::as_str).unwrap_or("");
-        format!("{file}:{line} {method}").trim().to_string()
+        format!(
+            "{}:{line} {}",
+            text(Some(f), "file"),
+            text(Some(f), "method")
+        )
+        .trim()
+        .to_string()
     });
     let mut out = serde_json::Map::new();
     for key in ["id", "received_at", "context", "severity"] {

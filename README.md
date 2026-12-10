@@ -1,0 +1,116 @@
+# bgsng
+
+A command-line client for the Bugsnag Data Access API. It signs in once with a personal auth token stored in the macOS Keychain, so it does not need the repeated browser sign-in the hosted Bugsnag MCP asks for.
+
+The command tree is built at startup from Bugsnag's official OpenAPI spec, which is embedded in the binary. Every operation the API offers is a command, and the token's own permissions decide which calls succeed. A few shortcuts cover daily triage.
+
+## Install
+
+```sh
+scripts/build-dev.sh     # release build, signed with your Developer ID identity
+scripts/install-dev.sh   # copies it to ~/.local/bin and prints the version
+```
+
+`build-dev.sh` signs with the single "Developer ID Application" identity in your keychain. If you have several, set `BGSNG_SIGN_IDENTITY=<sha1 hash>`. `--adhoc` builds unsigned when you have no certificate, but then the Keychain asks for access after every rebuild.
+
+## Sign in
+
+Create a personal auth token in Bugsnag (Settings → My account → Personal auth tokens), then:
+
+```sh
+bgsng auth login              # paste the token at a hidden prompt
+bgsng auth login --from-env   # or import BUGSNAG_AUTH_TOKEN from this shell
+bgsng auth status             # where the token comes from and whether Bugsnag accepts it
+bgsng auth logout             # remove it from the Keychain
+```
+
+The token lives in the login Keychain under service `bgsng`, account `default`, and nowhere else. `BGSNG_TOKEN` in the environment overrides it for one run (CI, or a different account). bgsng never prints the token: dry runs and errors show `token ***`.
+
+## Shortcuts
+
+```sh
+bgsng orgs
+bgsng projects [--org NAME|ID]
+bgsng errors [--project NAME|ID] [--status open|fixed|snoozed|ignored] [--since 7d] [--filter FIELD:TYPE:VALUE]
+bgsng error ERROR_ID          # the error plus a summary of its latest event
+bgsng events ERROR_ID
+bgsng event EVENT_ID
+bgsng comment ERROR_ID "Fixed in #123"
+bgsng fix|ignore|open ERROR_ID
+bgsng snooze ERROR_ID --for 7d | --occurrences N [--hours H] | --users N
+```
+
+`--project` and `--org` take an id, a name or a slug (`storefront`, `"Mobile App"`). A 24-character hex value is used as an id without a lookup. Anything else is matched case-insensitively against every organization the token can see. When several projects share a name, bgsng lists them with their ids and organizations and asks you to choose. When no organization is given and the token sees only one, bgsng uses that one.
+
+## Every operation
+
+```sh
+bgsng ops                       # all 141 operations: group, command, method, path
+bgsng ops --search comment
+bgsng errors --help             # the shortcut flags plus every errors operation
+bgsng errors list --project-id storefront --sort last_seen --direction desc
+bgsng projects list-project-releases --project-id storefront --json
+```
+
+Commands are grouped by the spec's tags: `current-user`, `errors`, `integrations`, `organizations`, `projects` and `scim`. Command names are the operation ids in kebab case, with short names for the common ones (`errors list`, `errors show`, `errors update`, `projects show`). Path and query parameters become flags. Body fields become flags too, or pass the whole body with `--body '{...}'`, `--body @file.json` or `--body -` (stdin).
+
+`errors` and `projects` work both ways. With no operation, `bgsng errors` runs the shortcut; `bgsng errors list` runs the spec operation.
+
+For anything else there is the raw form, which gets the same safety checks:
+
+```sh
+bgsng api GET /user/organizations --query admin=true
+bgsng api PATCH /projects/ID/errors/ID --body '{"operation":"fix"}'
+```
+
+## Filters, paging, output
+
+- **Filters:** `--filter error.status:eq:open` (repeatable) becomes Bugsnag's `filters[error.status][][type]=eq&filters[error.status][][value]=open`. Values may contain colons.
+- **Paging:** one page by default. `--limit N` follows pages until N items, `--all` follows every page, `--per-page N` sets the page size (Bugsnag's maximum is 100). On HTTP 429 bgsng waits for `Retry-After` (at most 60 seconds) and retries up to three times.
+- **Output:** a table sized to the terminal, or key/value lines for a single object. `--json` prints the raw response body, so it suits `jq` and agents. `--verbose` prints paging details to stderr.
+- **Dry run:** `--dry-run` prints the request with the token masked and sends nothing. It needs no token, and it skips name lookups, so a name stays in the printed URL.
+
+## Safety
+
+Destructive calls ask for confirmation at a terminal and need `--yes` otherwise. These are every `DELETE`, a fixed list of operations such as bulk updates and data deletion requests, and error updates whose operation is `delete` or `discard`. Without a terminal and without `--yes`, bgsng exits 5 and sends nothing. `bgsng api` matches its path against the spec, so a raw call is checked the same way.
+
+Text from the API is shown with control and bidirectional characters escaped, so an error message cannot rewrite your terminal.
+
+## Config
+
+```sh
+bgsng config set project storefront    # default for --project
+bgsng config set org acme-corp  # default for --org
+bgsng config set base-url URL      # e.g. a mock server
+bgsng config get [KEY]
+bgsng config unset KEY
+```
+
+The file is `~/.config/bgsng/config.toml`, or the path in `BGSNG_CONFIG`. It holds no secrets and rejects unknown keys. Precedence, highest first: flag, environment (`BGSNG_PROJECT`, `BGSNG_ORG`, `BGSNG_BASE_URL`), config file.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | OK |
+| 1 | API error (4xx/5xx other than 401 and 429), or `config get` of an unset key |
+| 2 | Usage: bad flag, missing value, unknown or ambiguous name |
+| 3 | No token, or Bugsnag rejected it (401) |
+| 4 | Still rate-limited after the retries |
+| 5 | Destructive call not confirmed |
+| 6 | Network failure |
+
+## For agents and scripts
+
+Add `--json` to any command. Results go to stdout. Errors go to stderr as `{"error":{"status":…,"message":…,"operation":…}}` and set the exit codes above. `bgsng ops --json` lists every operation with its group, command, method, path and whether it is destructive. `bgsng doctor --json` reports the version, base URL, config file, spec size and token state, without the token's value.
+
+## Updating the spec
+
+```sh
+scripts/update-spec.sh   # re-downloads spec/data-access-api.json and prints the operation count
+cargo test --workspace   # tests pin the shortcut operations and the command names
+```
+
+## Later
+
+A stdio MCP server built on the same library is planned as a second front end.

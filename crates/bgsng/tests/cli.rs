@@ -642,7 +642,10 @@ fn error_shortcut_shows_latest_event() {
     });
     server.mock(|when, then| {
         when.method(GET).path("/errors/e1/latest_event");
-        then.status(200).json_body(json!({"id": "ev1", "context": "/checkout", "exceptions": [{"errorClass": "TypeError", "message": "x is undefined", "stacktrace": [{"file": "app.js", "lineNumber": 10, "method": "pay"}]}]}));
+        then.status(200).json_body(json!({"id": "ev1", "context": "/checkout", "exceptions": [{"error_class": "TypeError", "message": "x is undefined", "stacktrace": [
+            {"file": "vendor/lib.js", "line_number": 3, "method": "call", "in_project": false},
+            {"file": "app.js", "line_number": 10, "method": "pay", "in_project": true}
+        ]}]}));
     });
     let (code, out, err) = run_api(&server, &["bgsng", "error", "e1", "--project", PROJ]);
     assert_eq!(code, 0, "{err}");

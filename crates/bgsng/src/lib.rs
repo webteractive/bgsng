@@ -2,6 +2,8 @@ use std::io::Write;
 
 pub mod cli;
 pub mod ctx;
+pub mod error;
+pub mod secret;
 pub mod version;
 
 use ctx::Ctx;

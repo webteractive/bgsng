@@ -16,6 +16,8 @@ pub struct Ctx {
     pub stdin: Box<dyn Read>,
     pub store: Box<dyn SecretStore>,
     pub confirmer: Box<dyn Confirmer>,
+    /// The terminal's width when stdout is one; read once at startup.
+    pub term_width: Option<usize>,
 }
 
 impl Ctx {
@@ -33,6 +35,7 @@ impl Ctx {
             stdin: Box::new(std::io::stdin()),
             store: Box::new(Keychain),
             confirmer: Box::new(TerminalConfirmer),
+            term_width: stdout_width(),
         }
     }
 
@@ -48,6 +51,7 @@ impl Ctx {
             stdin: Box::new(std::io::empty()),
             store: Box::new(MemoryStore::default()),
             confirmer: Box::new(FakeConfirmer::new(None)),
+            term_width: None,
         };
         (ctx, cap)
     }
@@ -58,6 +62,15 @@ impl Ctx {
             .map(String::as_str)
             .filter(|v| !v.is_empty())
     }
+}
+
+/// Columns of the terminal on stdout, or None when stdout is not a terminal.
+fn stdout_width() -> Option<usize> {
+    // SAFETY: TIOCGWINSZ only writes into the winsize struct we pass, and fd 1 is
+    // either a terminal or the call fails.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+    (ok && ws.ws_col > 0).then_some(ws.ws_col as usize)
 }
 
 fn default_config_path(env: &HashMap<String, String>) -> PathBuf {

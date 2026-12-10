@@ -10,6 +10,10 @@ pub const MORE_HINT: &str = "More results: rerun with --all or --limit <n>.";
 const MAX_COLUMNS: usize = 7;
 const MAX_CELL: usize = 60;
 
+/// Aligned columns with one rule under the header: easy to scan, no grid noise.
+const TABLE_STYLE: comfy_table::TableStyle = comfy_table::TableStyle::new()
+    .header_separator(comfy_table::LineStyle::none().fill('─').junction('─'));
+
 /// Columns for the operations people list most; others use a heuristic.
 const COLUMN_TABLE: &[(&str, &[&str])] = &[
     (
@@ -153,7 +157,7 @@ fn table(op_id: Option<&str>, items: &[Value], width: usize) -> String {
         .map(|c| sanitize(c))
         .collect();
     let mut t = comfy_table::Table::new();
-    t.load_style(comfy_table::presets::UTF8_HORIZONTAL_ONLY)
+    t.load_style(TABLE_STYLE)
         .set_content_arrangement(comfy_table::ContentArrangement::Dynamic)
         .set_width(width.clamp(40, u16::MAX as usize) as u16)
         .set_header(cols.clone());
@@ -309,6 +313,15 @@ mod tests {
             200,
         );
         assert!(!table.contains('\u{1b}'), "{table:?}");
+    }
+
+    #[test]
+    fn tables_rule_only_under_the_header() {
+        let body =
+            json!([{"id": "a", "name": "x"}, {"id": "b", "name": "y"}, {"id": "c", "name": "z"}]);
+        let out = render_human(None, &resp(body), 80);
+        let rules = out.lines().filter(|l| l.contains('─')).count();
+        assert_eq!(rules, 1, "{out}");
     }
 
     #[test]

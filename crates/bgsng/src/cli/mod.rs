@@ -149,6 +149,7 @@ pub fn emit(ctx: &mut Ctx, text: &str) -> Result<()> {
 pub fn width(ctx: &Ctx) -> usize {
     ctx.env("COLUMNS")
         .and_then(|c| c.parse().ok())
+        .or(ctx.term_width)
         .unwrap_or(DEFAULT_WIDTH)
 }
 
@@ -341,5 +342,20 @@ fn run_matched(ctx: &mut Ctx, matches: &ArgMatches, leaf: &ArgMatches) -> Result
             let _ = root().write_help(&mut help);
             emit(ctx, &String::from_utf8_lossy(&help)).map(|_| 0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn width_prefers_columns_then_terminal_then_default() {
+        let (mut ctx, _) = Ctx::for_test();
+        assert_eq!(width(&ctx), DEFAULT_WIDTH);
+        ctx.term_width = Some(150);
+        assert_eq!(width(&ctx), 150);
+        ctx.env.insert("COLUMNS".into(), "90".into());
+        assert_eq!(width(&ctx), 90);
     }
 }

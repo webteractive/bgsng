@@ -97,6 +97,7 @@ dependencies = [
  "comfy-table",
  "core-foundation",
  "httpmock",
+ "libc",
  "reqwest",
  "rpassword",
  "security-framework",

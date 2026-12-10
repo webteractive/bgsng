@@ -1,9 +1,11 @@
 use std::io::Write;
 
+pub mod auth;
 pub mod cli;
 pub mod client;
 pub mod ctx;
 pub mod error;
+pub mod keychain;
 pub mod names;
 pub mod request;
 pub mod secret;

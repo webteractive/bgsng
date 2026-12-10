@@ -3,6 +3,8 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::keychain::{Keychain, MemoryStore, SecretStore};
+
 /// Everything a command touches outside its own arguments. main.rs builds the real
 /// one; tests build one with captured output and no access to the real machine.
 pub struct Ctx {
@@ -11,6 +13,7 @@ pub struct Ctx {
     pub out: Box<dyn Write>,
     pub err: Box<dyn Write>,
     pub stdin: Box<dyn Read>,
+    pub store: Box<dyn SecretStore>,
 }
 
 impl Ctx {
@@ -26,6 +29,7 @@ impl Ctx {
             out: Box::new(std::io::stdout()),
             err: Box::new(std::io::stderr()),
             stdin: Box::new(std::io::stdin()),
+            store: Box::new(Keychain),
         }
     }
 
@@ -39,6 +43,7 @@ impl Ctx {
             out: Box::new(cap.out.clone()),
             err: Box::new(cap.err.clone()),
             stdin: Box::new(std::io::empty()),
+            store: Box::new(MemoryStore::default()),
         };
         (ctx, cap)
     }

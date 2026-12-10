@@ -222,11 +222,9 @@ pub fn send_prepared(
 ) -> Result<()> {
     let destructive = match op {
         Some(op) => safety::is_destructive(op, req.body.as_ref()),
-        // A raw path no spec template matches: treat any DELETE, and any body that
-        // asks to delete or discard, as destructive.
-        None => {
-            req.method == crate::spec::Method::Delete || safety::body_destroys(req.body.as_ref())
-        }
+        // A raw path no spec template matches: treat any DELETE or PUT, and any body
+        // that asks to delete or discard, as destructive.
+        None => safety::method_destroys(req.method) || safety::body_destroys(req.body.as_ref()),
     };
     if g.dry_run {
         let shown = Prepared {
@@ -356,13 +354,17 @@ pub fn dispatch(args: Vec<String>, ctx: &mut Ctx) -> i32 {
 }
 
 fn run_matched(ctx: &mut Ctx, matches: &ArgMatches, leaf: &ArgMatches) -> Result<i32> {
-    // These two never contact Bugsnag, and `config` must keep working when the
-    // config file itself holds a value GlobalOpts would refuse.
+    // These never contact Bugsnag, and must keep working when the config file holds
+    // a value GlobalOpts would refuse.
     match matches.subcommand() {
         Some(("version", _)) => {
             return emit(ctx, &format!("bgsng {}\n", version::line())).map(|_| 0);
         }
         Some(("config", sub)) => return admin::config(ctx, sub),
+        Some(("self-update", sub)) => {
+            let json = matches!(leaf.try_get_one::<bool>("json"), Ok(Some(true)));
+            return admin::self_update(ctx, sub, json);
+        }
         _ => {}
     }
     let g = GlobalOpts::from_matches(ctx, leaf)?;

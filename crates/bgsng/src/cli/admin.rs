@@ -14,6 +14,7 @@ use crate::request::{Prepared, QueryValue, encode_query, read_body_arg};
 use crate::safety;
 use crate::secret::Secret;
 use crate::spec::{Method, Registry};
+use crate::update::{self, Outcome};
 
 use super::{GlobalOpts, emit, send_prepared, show};
 
@@ -140,6 +141,14 @@ pub fn commands() -> Vec<Command> {
                     .about("Which token is in use and whether Bugsnag accepts it"),
             ),
         Command::new("doctor").about("Check the token, base URL, config and embedded spec"),
+        Command::new("self-update")
+            .about("Replace this bgsng with the latest release (needs the gh CLI)")
+            .arg(
+                Arg::new("check")
+                    .long("check")
+                    .action(clap::ArgAction::SetTrue)
+                    .help("Only say whether a newer release exists"),
+            ),
     ]
 }
 
@@ -350,4 +359,44 @@ pub fn doctor(ctx: &mut Ctx, g: &GlobalOpts) -> Result<i32> {
     };
     emit(ctx, &text)?;
     Ok(status_exit(&r))
+}
+
+/// `bgsng self-update [--check]`. Never contacts Bugsnag, so it runs without the
+/// global options (a bad config must not block updating to a fixed release).
+pub fn self_update(ctx: &mut Ctx, m: &ArgMatches, json: bool) -> Result<i32> {
+    let exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| Error::Update(format!("could not find this bgsng's path: {e}")))?;
+    let check = m.get_flag("check");
+    let outcome = update::self_update(&*ctx.runner, crate::version::VERSION, &exe, check)?;
+    let (current, latest, available, updated) = match &outcome {
+        Outcome::Current { version } => (version.clone(), version.clone(), false, false),
+        Outcome::Available { current, latest } => (current.clone(), latest.clone(), true, false),
+        Outcome::Updated { from, to, .. } => (from.clone(), to.clone(), false, true),
+    };
+    let text = if json {
+        format!(
+            "{}\n",
+            json!({
+                "current": current,
+                "latest": latest,
+                "available": available,
+                "updated": updated,
+                "path": exe.display().to_string(),
+            })
+        )
+    } else {
+        match outcome {
+            Outcome::Current { version } => format!("bgsng {version} is up to date.\n"),
+            Outcome::Available { current, latest } => {
+                format!(
+                    "bgsng {latest} is available; this is {current}. Run `bgsng self-update`.\n"
+                )
+            }
+            Outcome::Updated { from, to, path } => {
+                format!("Updated {} from {from} to {to}.\n", path.display())
+            }
+        }
+    };
+    emit(ctx, &text).map(|_| 0)
 }

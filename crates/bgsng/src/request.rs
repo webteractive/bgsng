@@ -196,17 +196,36 @@ fn build_body(op: &Operation, input: &CallInput) -> Result<Option<Value>> {
     Ok(Some(body))
 }
 
+/// The largest --body read from a file or stdin.
+pub const MAX_BODY_ARG: u64 = 10 * 1024 * 1024;
+
+fn read_capped(r: &mut dyn Read, what: &str) -> Result<String> {
+    let mut buf = Vec::new();
+    r.take(MAX_BODY_ARG + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| Error::Usage(format!("could not read --body {what}: {e}")))?;
+    if buf.len() as u64 > MAX_BODY_ARG {
+        return Err(Error::Usage(format!(
+            "--body {what} is larger than {} MiB",
+            MAX_BODY_ARG / 1024 / 1024
+        )));
+    }
+    String::from_utf8(buf).map_err(|_| Error::Usage(format!("--body {what} is not UTF-8")))
+}
+
 /// A --body argument: inline JSON, `@path` to read a file, or `-` for stdin.
 pub fn read_body_arg(arg: &str, stdin: &mut dyn Read) -> Result<Value> {
     let text = if arg == "-" {
-        let mut s = String::new();
-        stdin
-            .read_to_string(&mut s)
-            .map_err(|e| Error::Usage(format!("could not read --body from stdin: {e}")))?;
-        s
+        read_capped(stdin, "stdin")?
     } else if let Some(path) = arg.strip_prefix('@') {
-        std::fs::read_to_string(path)
-            .map_err(|e| Error::Usage(format!("could not read --body file {path}: {e}")))?
+        let what = format!("file {path}");
+        let unreadable =
+            |e: std::io::Error| Error::Usage(format!("could not read --body {what}: {e}"));
+        // Only a regular file: a device or FIFO could block or never end.
+        if !std::fs::metadata(path).map_err(unreadable)?.is_file() {
+            return Err(Error::Usage(format!("--body {what} is not a regular file")));
+        }
+        read_capped(&mut std::fs::File::open(path).map_err(unreadable)?, &what)?
     } else {
         arg.to_string()
     };
@@ -354,5 +373,27 @@ mod tests {
             read_body_arg("{nope", &mut empty),
             Err(Error::Usage(_))
         ));
+    }
+
+    #[test]
+    fn a_body_file_must_be_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [dir.path().display().to_string(), "/dev/null".to_string()] {
+            let err = read_body_arg(&format!("@{path}"), &mut std::io::empty()).unwrap_err();
+            assert!(err.message().contains("regular file"), "{path}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn a_body_over_the_cap_is_refused() {
+        let big = format!("\"{}\"", "x".repeat(MAX_BODY_ARG as usize - 1));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.json");
+        std::fs::write(&file, &big).unwrap();
+        let err =
+            read_body_arg(&format!("@{}", file.display()), &mut std::io::empty()).unwrap_err();
+        assert!(err.message().contains("larger than"), "{err:?}");
+        let err = read_body_arg("-", &mut std::io::Cursor::new(big.into_bytes())).unwrap_err();
+        assert!(err.message().contains("larger than"), "{err:?}");
     }
 }

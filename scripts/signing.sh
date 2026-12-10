@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourced by build-dev.sh; not run on its own.
+# Sourced by build-dev.sh, package.sh and release.sh; not run on its own.
 # Finds the single Developer ID Application identity by SHA-1 hash, so the source
 # never names anyone (macos-release-signing rule).
 die() { echo "$(basename "$0"): $*" >&2; exit 1; }

@@ -1,6 +1,7 @@
 //! The HTTP side: auth and version headers, Link pagination, 429 retry, and turning
 //! Bugsnag's error responses into `Error`s that never carry the token.
 
+use std::io::Read;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -29,10 +30,14 @@ pub struct Response {
     pub next_url: Option<String>,
 }
 
+/// The largest response body bgsng reads; Bugsnag's pages are far smaller.
+pub const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
+
 pub struct Client {
     http: reqwest::blocking::Client,
     token: Secret,
     sleeper: Box<dyn Fn(Duration)>,
+    max_body: u64,
 }
 
 impl Client {
@@ -40,13 +45,22 @@ impl Client {
         let http = reqwest::blocking::Client::builder()
             .user_agent(format!("bgsng/{}", crate::version::VERSION))
             .timeout(Duration::from_secs(60))
+            // A redirect would replay a DELETE or PATCH, with the token, at a path
+            // nobody asked for; a 3xx is reported instead.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("the HTTP client builds with static settings");
         Client {
             http,
             token,
             sleeper: Box::new(std::thread::sleep),
+            max_body: MAX_RESPONSE,
         }
+    }
+
+    pub fn with_max_body(mut self, bytes: u64) -> Client {
+        self.max_body = bytes;
+        self
     }
 
     pub fn with_sleeper(mut self, f: impl Fn(Duration) + 'static) -> Client {
@@ -135,7 +149,7 @@ impl Client {
             if let Some(b) = body {
                 rb = rb.json(b);
             }
-            let res = rb
+            let mut res = rb
                 .send()
                 .map_err(|e| Error::Network(self.scrub(&e.to_string())))?;
             let status = res.status().as_u16();
@@ -148,9 +162,36 @@ impl Client {
             let retry_after = header("Retry-After");
             let link = header("Link");
             let total = header("X-Total-Count").and_then(|v| v.trim().parse().ok());
-            let text = res
-                .text()
+            let location = header("Location");
+            let mut raw = Vec::new();
+            (&mut res)
+                .take(self.max_body + 1)
+                .read_to_end(&mut raw)
                 .map_err(|e| Error::Network(self.scrub(&e.to_string())))?;
+            if raw.len() as u64 > self.max_body {
+                return Err(Error::Api {
+                    status,
+                    message: format!(
+                        "the response is larger than {} bytes; bgsng stopped reading it",
+                        self.max_body
+                    ),
+                    operation: operation.map(String::from),
+                });
+            }
+            if (300..400).contains(&status) {
+                return Err(Error::Api {
+                    status,
+                    message: format!(
+                        "Bugsnag answered with a redirect (HTTP {status}) to {}; bgsng does not follow redirects, so nothing was sent there",
+                        self.scrub(&truncate(
+                            location.as_deref().unwrap_or("nowhere").trim(),
+                            200
+                        ))
+                    ),
+                    operation: operation.map(String::from),
+                });
+            }
+            let text = String::from_utf8_lossy(&raw).into_owned();
             if status == 429 {
                 if attempt >= MAX_RETRIES {
                     return Err(Error::RateLimited(format!(
@@ -654,5 +695,56 @@ mod tests {
         assert!(text.starts_with("POST http://x/y\n"), "{text}");
         assert!(text.contains("Authorization: token ***"));
         assert!(text.contains("\"a\": 1"));
+    }
+
+    #[test]
+    fn redirects_are_not_followed() {
+        let server = MockServer::start();
+        let elsewhere = server.mock(|when, then| {
+            when.path("/elsewhere");
+            then.status(200).json_body(json!({}));
+        });
+        server.mock(|when, then| {
+            when.method(DELETE).path("/projects/p");
+            then.status(307)
+                .header("Location", server.url("/elsewhere"));
+        });
+        let req = Prepared {
+            method: Method::Delete,
+            url: server.url("/projects/p"),
+            body: None,
+        };
+        let err = client().send(&req, &PageOpts::default(), None).unwrap_err();
+        elsewhere.assert_calls(0);
+        assert!(err.message().contains("redirect"), "{err:?}");
+        assert_eq!(err.exit_code(), 1);
+    }
+
+    #[test]
+    fn a_response_over_the_cap_is_refused() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.path("/big");
+            then.status(200).body(format!("\"{}\"", "x".repeat(1023)));
+        });
+        let err = client()
+            .with_max_body(1024)
+            .send(&get(server.url("/big")), &PageOpts::default(), None)
+            .unwrap_err();
+        assert!(err.message().contains("larger than"), "{err:?}");
+    }
+
+    #[test]
+    fn a_response_at_the_cap_is_read() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.path("/fits");
+            then.status(200).body(format!("\"{}\"", "x".repeat(1022)));
+        });
+        let r = client()
+            .with_max_body(1024)
+            .send(&get(server.url("/fits")), &PageOpts::default(), None)
+            .unwrap();
+        assert_eq!(r.body, Some(json!("x".repeat(1022))));
     }
 }

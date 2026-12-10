@@ -6,12 +6,27 @@ The command tree is built at startup from Bugsnag's official OpenAPI spec, which
 
 ## Install
 
+bgsng is internal and has no published release yet, so each Mac builds it from a clone. It needs Rust (rustup picks up the pinned 1.92 from `rust-toolchain.toml`) and runs on macOS.
+
 ```sh
+git clone git@github.com:webteractive/bgsng.git ~/AI/bgsng
+cd ~/AI/bgsng
 scripts/build-dev.sh     # release build, signed with your Developer ID identity
 scripts/install-dev.sh   # copies it to ~/.local/bin and prints the version
+bgsng auth login         # the token lives in this Mac's Keychain, so sign in on each Mac
 ```
 
+To update, `git pull` and run the two scripts again.
+
 `build-dev.sh` signs with the single "Developer ID Application" identity in your keychain. If you have several, set `BGSNG_SIGN_IDENTITY=<sha1 hash>`. `--adhoc` builds unsigned when you have no certificate, but then the Keychain asks for access after every rebuild.
+
+### Once releases exist
+
+The release tooling is in place for when bgsng is published: `scripts/release.sh` (see Releasing), `./install.sh` to download the latest release into `~/.local/bin`, and `bgsng self-update [--check]` to replace an installed copy. Until a release is published they report that none was found. The repository is private, so both go through the [gh CLI](https://cli.github.com) logged in to an account that can see `webteractive/bgsng`.
+
+A release is the signed binary itself plus its checksum, so there is nothing to unpack. Both check the download's SHA-256 checksum, then require an intact Developer ID signature from the same team as the copy already installed, and replace nothing when a check fails. `self-update` will not replace a cargo build under `target/`, nor a copy that is not Developer ID signed (there is no team to check against); reinstall those with `install.sh`.
+
+On a first install nothing on your Mac says who publishes bgsng yet. Set `BGSNG_TEAM_ID=<Apple team ID>` (ask whoever publishes the releases, and get it from them directly, not from the release page) to pin it, or run `install.sh` in a terminal: it then shows the certificate the download is signed with and installs only if you answer `y`. Without either, it refuses. Later installs and `self-update` pin the team of the copy already installed.
 
 ## Sign in
 
@@ -72,9 +87,9 @@ bgsng api PATCH /projects/ID/errors/ID --body '{"operation":"fix"}'
 
 ## Safety
 
-Destructive calls ask for confirmation at a terminal and need `--yes` otherwise. These are every `DELETE`, a fixed list of operations such as bulk updates and data deletion requests, and error updates whose operation is `delete` or `discard`. Without a terminal and without `--yes`, bgsng exits 5 and sends nothing. `bgsng api` normalises its path (dropping empty segments, refusing `.` and `..`) and matches it against the spec, so a raw call is checked the same way; a raw call no template matches is still treated as destructive when it is a `DELETE` or its body asks to delete or discard. Path values such as `--error-id` may not be `.` or `..`.
+Destructive calls ask for confirmation at a terminal and need `--yes` otherwise. These are every `DELETE`, every `PUT` (it replaces the whole resource, such as a project's assignment rules or a SCIM user), a fixed list of operations such as data deletion requests and SCIM patches that can remove members, and error updates whose operation is `delete` or `discard`. Without a terminal and without `--yes`, bgsng exits 5 and sends nothing. `bgsng api` normalises its path (dropping empty segments, refusing `.` and `..`) and matches it against the spec, so a raw call is checked the same way; a raw call no template matches is still treated as destructive when it is a `DELETE` or `PUT` or its body asks to delete or discard. Path values such as `--error-id` may not be `.` or `..`.
 
-Text from the API is shown with control and bidirectional characters escaped, so an error message cannot rewrite your terminal.
+Text from the API is shown with control and bidirectional characters escaped, so an error message cannot rewrite your terminal. bgsng never follows a redirect (it would replay the call, token included, somewhere nobody asked for); a 3xx is reported as an error. It stops reading a response past 64 MiB, and a `--body` from a file or stdin past 10 MiB; `--body @path` reads only regular files.
 
 ## Config
 
@@ -93,7 +108,7 @@ The file is `~/.config/bgsng/config.toml`, or the path in `BGSNG_CONFIG`. It hol
 | Code | Meaning |
 |---|---|
 | 0 | OK |
-| 1 | API error (4xx/5xx other than 401 and 429), or `config get` of an unset key |
+| 1 | API error (4xx/5xx other than 401 and 429), `config get` of an unset key, or `self-update` refused a download (checksum, signature or team) |
 | 2 | Usage: bad flag, missing value, unknown or ambiguous name |
 | 3 | No token, or Bugsnag rejected it (401); also `auth status` and `doctor` when the token is missing or rejected |
 | 4 | Still rate-limited after the retries |
@@ -110,6 +125,18 @@ Add `--json` to any command. Results go to stdout. Errors go to stderr as `{"err
 scripts/update-spec.sh   # re-downloads spec/data-access-api.json and prints the operation count
 cargo test --workspace   # tests pin the shortcut operations and the command names
 ```
+
+## Releasing
+
+1. Bump `version` in `Cargo.toml`, run `cargo update -p bgsng --offline`, then commit and push it like any change.
+2. Run `/prepare-for-release` and continue only on its GO.
+3. Run:
+
+```sh
+scripts/release.sh 0.2.0
+```
+
+`release.sh` makes no commits. Before changing anything it checks the version is plain `x.y.z` and matches `Cargo.toml`, that HEAD is a clean, pushed `main`, the tag is unused, the signing identity resolves, the `notary` notarytool keychain profile works and the `gh` account can see the repository. Then it runs fmt, clippy, the tests and `cargo deny`, builds an arm64 binary signed with hardened runtime, notarizes it (uploaded inside a throwaway zip, since notarytool takes no bare binaries), confirms Apple's notarization record covers that exact binary, writes the checksum, and only then tags HEAD, pushes the tag, creates the GitHub release and installs the published build with `install.sh`. `BGSNG_NOTARY_PROFILE` picks a different notary profile.
 
 ## Later
 

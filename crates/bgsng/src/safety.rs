@@ -8,8 +8,8 @@ use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::spec::{Method, Operation, Registry};
 
-/// Destructive operations whose method is not DELETE, or that the design names
-/// explicitly. A test checks each id still exists in the spec.
+/// Destructive operations whose method is not DELETE or PUT, or that the design
+/// names explicitly. A test checks each id still exists in the spec.
 pub const DESTRUCTIVE_IDS: &[&str] = &[
     "revokeOrganizationApiKey",
     "revokeOrganizationAuthToken",
@@ -20,6 +20,9 @@ pub const DESTRUCTIVE_IDS: &[&str] = &[
     "createProjectEventDataDeletion",
     "confirmProjectEventDataDeletion",
     "deleteAllErrorsInProject",
+    // SCIM patches whose operations can remove users and group members.
+    "patchScimCollaborator",
+    "updateScimGroup",
 ];
 
 /// Error updates whose `operation` makes them destructive.
@@ -33,8 +36,14 @@ pub fn body_destroys(body: Option<&Value>) -> bool {
         .is_some_and(|o| DESTRUCTIVE_ERROR_OPS.contains(&o))
 }
 
+/// DELETE removes and PUT replaces the whole resource (assignment rules, grouping
+/// rulesets, SCIM users), so both always ask first.
+pub fn method_destroys(method: Method) -> bool {
+    matches!(method, Method::Delete | Method::Put)
+}
+
 pub fn is_destructive(op: &Operation, body: Option<&Value>) -> bool {
-    if op.method == Method::Delete || DESTRUCTIVE_IDS.contains(&op.id.as_str()) {
+    if method_destroys(op.method) || DESTRUCTIVE_IDS.contains(&op.id.as_str()) {
         return true;
     }
     ERROR_UPDATE_IDS.contains(&op.id.as_str()) && body_destroys(body)
@@ -231,5 +240,19 @@ mod tests {
                 .exit_code(),
             5
         );
+    }
+
+    #[test]
+    fn put_replacements_and_scim_removals_are_destructive() {
+        for id in [
+            "replaceProjectErrorAssignmentRules",
+            "updateProjectNetworkGroupingRuleset",
+            "updateScimCollaborator",
+            "patchScimCollaborator",
+            "updateScimGroup",
+        ] {
+            assert!(is_destructive(op(id), None), "{id}");
+        }
+        assert!(!is_destructive(op("updateProject"), None));
     }
 }

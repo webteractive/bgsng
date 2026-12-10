@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::keychain::{Keychain, MemoryStore, SecretStore};
 use crate::safety::{Confirmer, FakeConfirmer, TerminalConfirmer};
+use crate::update::{Output, Runner, SystemRunner};
 
 /// Everything a command touches outside its own arguments. main.rs builds the real
 /// one; tests build one with captured output and no access to the real machine.
@@ -18,6 +19,17 @@ pub struct Ctx {
     pub confirmer: Box<dyn Confirmer>,
     /// The terminal's width when stdout is one; read once at startup.
     pub term_width: Option<usize>,
+    /// Runs gh, codesign and friends for self-update.
+    pub runner: Box<dyn Runner>,
+}
+
+/// The test runner: every program is missing, so nothing outside the test runs.
+struct NoPrograms;
+
+impl Runner for NoPrograms {
+    fn run(&self, _: &str, _: &[&str]) -> std::io::Result<Output> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
 }
 
 impl Ctx {
@@ -36,6 +48,7 @@ impl Ctx {
             store: Box::new(Keychain),
             confirmer: Box::new(TerminalConfirmer),
             term_width: stdout_width(),
+            runner: Box::new(SystemRunner),
         }
     }
 
@@ -52,6 +65,7 @@ impl Ctx {
             store: Box::new(MemoryStore::default()),
             confirmer: Box::new(FakeConfirmer::new(None)),
             term_width: None,
+            runner: Box::new(NoPrograms),
         };
         (ctx, cap)
     }

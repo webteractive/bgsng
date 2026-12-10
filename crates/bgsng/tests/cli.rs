@@ -1158,3 +1158,68 @@ fn a_bad_base_url_in_config_can_still_be_fixed_with_config() {
         0
     );
 }
+
+// ---- self-update ----
+
+struct LatestIs(&'static str);
+
+impl bgsng::update::Runner for LatestIs {
+    fn run(&self, program: &str, args: &[&str]) -> std::io::Result<bgsng::update::Output> {
+        assert_eq!(program, "gh", "only gh is reached in these tests: {args:?}");
+        Ok(bgsng::update::Output {
+            ok: true,
+            stdout: format!("{}\n", self.0),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn self_update_reports_up_to_date_and_available() {
+    let current = env!("CARGO_PKG_VERSION");
+    let (mut ctx, cap) = Ctx::for_test();
+    ctx.runner = Box::new(LatestIs(Box::leak(format!("v{current}").into_boxed_str())));
+    assert_eq!(run_with(&mut ctx, &["bgsng", "self-update"]), 0);
+    assert!(cap.stdout().contains("up to date"), "{}", cap.stdout());
+
+    let (mut ctx, cap) = Ctx::for_test();
+    ctx.runner = Box::new(LatestIs("v99.0.0"));
+    assert_eq!(
+        run_with(&mut ctx, &["bgsng", "self-update", "--check", "--json"]),
+        0
+    );
+    let v: Value = serde_json::from_str(&cap.stdout()).unwrap();
+    assert_eq!(v["available"], true);
+    assert_eq!(v["latest"], "99.0.0");
+    assert_eq!(v["current"], current);
+}
+
+#[test]
+fn self_update_never_replaces_a_cargo_build() {
+    let (mut ctx, cap) = Ctx::for_test();
+    ctx.runner = Box::new(LatestIs("v99.0.0"));
+    assert_eq!(run_with(&mut ctx, &["bgsng", "self-update"]), 2);
+    assert!(cap.stderr().contains("cargo build"), "{}", cap.stderr());
+}
+
+#[test]
+fn self_update_without_gh_says_how_to_get_it() {
+    let (mut ctx, cap) = Ctx::for_test();
+    assert_eq!(run_with(&mut ctx, &["bgsng", "self-update", "--check"]), 2);
+    assert!(cap.stderr().contains("gh"), "{}", cap.stderr());
+}
+
+#[test]
+fn a_raw_put_to_an_unknown_path_asks_first() {
+    let server = MockServer::start();
+    let put = server.mock(|when, then| {
+        when.method(httpmock::Method::PUT).path("/somewhere/new");
+        then.status(200).json_body(json!({}));
+    });
+    let (code, _, err) = run_api(
+        &server,
+        &["bgsng", "api", "PUT", "/somewhere/new", "--body", "{}"],
+    );
+    assert_eq!(code, 5, "{err}");
+    put.assert_calls(0);
+}

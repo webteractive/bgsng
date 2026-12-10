@@ -18,6 +18,8 @@ pub enum Error {
     RateLimited(String),
     NotConfirmed(String),
     Network(String),
+    /// self-update refused a download or could not install it.
+    Update(String),
     /// stdout was closed by the reader (`| head`); ends quietly with exit 0.
     BrokenPipe,
 }
@@ -32,6 +34,7 @@ impl Error {
             Error::RateLimited(_) => 4,
             Error::NotConfirmed(_) => 5,
             Error::Network(_) => 6,
+            Error::Update(_) => 1,
             Error::BrokenPipe => 0,
         }
     }
@@ -43,7 +46,8 @@ impl Error {
             | Error::Auth(m)
             | Error::RateLimited(m)
             | Error::NotConfirmed(m)
-            | Error::Network(m) => m,
+            | Error::Network(m)
+            | Error::Update(m) => m,
             Error::BrokenPipe => "output closed",
         }
     }

@@ -14,6 +14,7 @@ pub mod resolve;
 pub mod safety;
 pub mod secret;
 pub mod spec;
+pub mod update;
 pub mod version;
 
 use ctx::Ctx;

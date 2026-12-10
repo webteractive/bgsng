@@ -60,6 +60,19 @@ pub fn resolve_org(client: &Client, base_url: &str, value: &str) -> Result<Strin
     }
 }
 
+/// The organization to use when none was given: the token's only one, if it has
+/// exactly one.
+pub fn only_org(client: &Client, base_url: &str) -> Result<String> {
+    let orgs = list(client, base_url, "/user/organizations")?;
+    match orgs.as_slice() {
+        [one] => Ok(field(one, "id").to_string()),
+        _ => Err(Error::Usage(format!(
+            "this token sees {} organizations; pass --org <name> (or --organization-id), or set a default with `bgsng config set org <name>`",
+            orgs.len()
+        ))),
+    }
+}
+
 pub fn resolve_project(client: &Client, base_url: &str, value: &str) -> Result<String> {
     if looks_like_id(value) {
         return Ok(value.to_string());

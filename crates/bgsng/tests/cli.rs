@@ -888,3 +888,34 @@ fn doctor_reports_without_token_value() {
     let (code, _, _) = run(&["bgsng", "doctor", "--base-url", "http://127.0.0.1:1"]);
     assert_eq!(code, 3);
 }
+
+#[test]
+fn the_only_org_is_used_when_none_is_given() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET).path("/user/organizations");
+        then.status(200)
+            .json_body(json!([{"id": "o1", "name": "Acme", "slug": "acme"}]));
+    });
+    let projects = server.mock(|when, then| {
+        when.method(GET).path("/organizations/o1/projects");
+        then.status(200)
+            .json_body(json!([{"id": SHOP, "name": "Shop"}]));
+    });
+    let (code, out, err) = run_api(&server, &["bgsng", "projects"]);
+    assert_eq!(code, 0, "{err}");
+    projects.assert_calls(1);
+    assert!(out.contains("Shop"));
+}
+
+#[test]
+fn several_orgs_and_none_given_says_how_to_choose() {
+    let server = MockServer::start();
+    orgs_and_projects(&server);
+    let (code, _, err) = run_api(&server, &["bgsng", "projects"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("--org") && err.contains("bgsng config set org"),
+        "{err}"
+    );
+}

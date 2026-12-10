@@ -219,8 +219,9 @@ pub fn send_prepared(
 }
 
 /// Fills an omitted project_id / organization_id from BGSNG_PROJECT / BGSNG_ORG or
-/// the config file, and turns a name or slug into an id. Dry runs skip the lookup so
-/// they never need the token.
+/// the config file, and turns a name or slug into an id. An organization nobody named
+/// defaults to the token's only one. Dry runs skip the lookups so they never need
+/// the token.
 pub fn fill_defaults(
     ctx: &Ctx,
     op: &Operation,
@@ -242,7 +243,14 @@ pub fn fill_defaults(
             .cloned()
             .or_else(|| ctx.env(env_key).map(String::from))
             .or(configured);
-        let Some(value) = value else { continue };
+        let Some(value) = value else {
+            if *name == "organization_id" && !g.dry_run {
+                let (token, _) = auth::resolve_token(ctx)?;
+                let org = resolve::only_org(&Client::new(token), &g.base_url)?;
+                input.path.insert(name.to_string(), org);
+            }
+            continue;
+        };
         let value = if g.dry_run || resolve::looks_like_id(&value) {
             value
         } else {

@@ -81,12 +81,12 @@ Text from the API is shown with control and bidirectional characters escaped, so
 ```sh
 bgsng config set project storefront    # default for --project
 bgsng config set org acme-corp  # default for --org
-bgsng config set base-url URL      # e.g. a mock server
+bgsng config set base-url URL      # e.g. a mock server; https, or http only to localhost
 bgsng config get [KEY]
 bgsng config unset KEY
 ```
 
-The file is `~/.config/bgsng/config.toml`, or the path in `BGSNG_CONFIG`. It holds no secrets and rejects unknown keys. Precedence, highest first: flag, environment (`BGSNG_PROJECT`, `BGSNG_ORG`, `BGSNG_BASE_URL`), config file.
+The file is `~/.config/bgsng/config.toml`, or the path in `BGSNG_CONFIG`. It holds no secrets and rejects unknown keys. Because the token is sent to the base URL, every base URL (flag, `BGSNG_BASE_URL` or config) must be https; plain http is accepted only for localhost and loopback addresses. Precedence, highest first: flag, environment (`BGSNG_PROJECT`, `BGSNG_ORG`, `BGSNG_BASE_URL`), config file.
 
 ## Exit codes
 

@@ -89,8 +89,8 @@ pub fn logout(ctx: &mut Ctx) -> Result<()> {
     ctx.store.delete()
 }
 
-/// Never fails: a missing token is reported as no source, an unreachable or
-/// rejecting Bugsnag as not valid.
+/// Never fails: a missing token is reported as no source, a rejected one as not
+/// valid, and an unreachable Bugsnag as `valid: None` with a source.
 pub fn status(ctx: &Ctx, base_url: &str) -> StatusReport {
     match resolve_token(ctx) {
         Ok((token, source)) => StatusReport {

@@ -1091,3 +1091,70 @@ fn an_unreadable_org_does_not_break_project_lookup() {
         "names the org it could not read: {err}"
     );
 }
+
+// ---- Release security review ----
+
+#[test]
+fn plain_http_base_url_is_refused_except_loopback() {
+    let (code, _, err) = run(&[
+        "bgsng",
+        "orgs",
+        "--dry-run",
+        "--base-url",
+        "http://api.example.com",
+    ]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("https"), "{err}");
+    let (mut ctx, _) = Ctx::for_test();
+    ctx.env
+        .insert("BGSNG_BASE_URL".into(), "http://10.0.0.5".into());
+    assert_eq!(run_with(&mut ctx, &["bgsng", "orgs", "--dry-run"]), 2);
+    for ok in [
+        "https://api.example.com",
+        "http://127.0.0.1:9",
+        "http://localhost:9",
+        "http://[::1]:9",
+    ] {
+        let (code, _, err) = run(&["bgsng", "orgs", "--dry-run", "--base-url", ok]);
+        assert_eq!(code, 0, "{ok}: {err}");
+    }
+}
+
+#[test]
+fn a_bad_base_url_in_config_can_still_be_fixed_with_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "base-url = \"http://api.example.com\"\n").unwrap();
+    let (mut ctx, _) = Ctx::for_test();
+    ctx.config_path = path.clone();
+    assert_eq!(run_with(&mut ctx, &["bgsng", "orgs", "--dry-run"]), 2);
+    assert_eq!(
+        run_with(&mut ctx, &["bgsng", "config", "get", "base-url"]),
+        0
+    );
+    assert_eq!(
+        run_with(&mut ctx, &["bgsng", "config", "unset", "base-url"]),
+        0
+    );
+    assert_eq!(run_with(&mut ctx, &["bgsng", "orgs", "--dry-run"]), 0);
+    assert_eq!(
+        run_with(
+            &mut ctx,
+            &["bgsng", "config", "set", "base-url", "http://10.0.0.5"]
+        ),
+        2
+    );
+    assert_eq!(
+        run_with(
+            &mut ctx,
+            &[
+                "bgsng",
+                "config",
+                "set",
+                "base-url",
+                "https://api.example.com"
+            ]
+        ),
+        0
+    );
+}

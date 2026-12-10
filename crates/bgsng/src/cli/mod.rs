@@ -21,6 +21,26 @@ use crate::version;
 pub const DEFAULT_BASE_URL: &str = "https://api.bugsnag.com";
 const DEFAULT_WIDTH: usize = 100;
 
+/// The token travels to the base URL, so it must be https; plain http is allowed only
+/// to this machine (a mock server or a local proxy).
+pub(crate) fn check_base_url(raw: &str) -> Result<()> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|e| Error::Usage(format!("base URL {raw:?} is not a URL: {e}")))?;
+    let host = url.host_str().unwrap_or("");
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if loopback => Ok(()),
+        _ => Err(Error::Usage(format!(
+            "base URL {raw:?} must use https (plain http only to localhost), since the token is sent to it"
+        ))),
+    }
+}
+
 /// Flags every command accepts.
 #[derive(Debug, Clone, Default)]
 pub struct GlobalOpts {
@@ -52,6 +72,7 @@ impl GlobalOpts {
             .or_else(|| ctx.env("BGSNG_BASE_URL").map(String::from))
             .or(config.base_url)
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        check_base_url(&base_url)?;
         Ok(GlobalOpts {
             json: flag("json"),
             all: flag("all"),
@@ -113,7 +134,7 @@ fn global_args() -> Vec<Arg> {
             .long("base-url")
             .value_name("URL")
             .global(true)
-            .help("API base URL [default: https://api.bugsnag.com, or BGSNG_BASE_URL]")
+            .help("API base URL, https only (http only to localhost) [default: BGSNG_BASE_URL, then config base-url, then https://api.bugsnag.com]")
             .help_heading("Global"),
     ]
 }
@@ -335,10 +356,17 @@ pub fn dispatch(args: Vec<String>, ctx: &mut Ctx) -> i32 {
 }
 
 fn run_matched(ctx: &mut Ctx, matches: &ArgMatches, leaf: &ArgMatches) -> Result<i32> {
+    // These two never contact Bugsnag, and `config` must keep working when the
+    // config file itself holds a value GlobalOpts would refuse.
+    match matches.subcommand() {
+        Some(("version", _)) => {
+            return emit(ctx, &format!("bgsng {}\n", version::line())).map(|_| 0);
+        }
+        Some(("config", sub)) => return admin::config(ctx, sub),
+        _ => {}
+    }
     let g = GlobalOpts::from_matches(ctx, leaf)?;
     match matches.subcommand() {
-        Some(("version", _)) => emit(ctx, &format!("bgsng {}\n", version::line())).map(|_| 0),
-        Some(("config", sub)) => admin::config(ctx, sub),
         Some(("api", sub)) => admin::api(ctx, sub, &g),
         Some(("ops", sub)) => admin::ops(ctx, sub, &g),
         Some(("auth", sub)) => admin::auth_cmd(ctx, sub, &g),

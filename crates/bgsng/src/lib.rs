@@ -18,7 +18,6 @@ pub mod version;
 
 use ctx::Ctx;
 
-/// Runs bgsng with `args` (including argv[0]) and returns the exit code.
 /// Arguments as Strings; bytes that are not UTF-8 become U+FFFD instead of a panic.
 pub fn lossy_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<String> {
     args.into_iter()
@@ -26,6 +25,7 @@ pub fn lossy_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<Str
         .collect()
 }
 
+/// Runs bgsng with `args` (including argv[0]) and returns the exit code.
 pub fn run(args: Vec<String>, ctx: &mut Ctx) -> i32 {
     let code = cli::dispatch(args, ctx);
     let _ = ctx.out.flush();

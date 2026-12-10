@@ -120,7 +120,7 @@ pub fn truncate(s: &str, max: usize) -> String {
 
 /// Text from Bugsnag made safe for a terminal. Error messages and metadata come from
 /// the apps that report to Bugsnag, so an escape sequence in one could rewrite the
-/// screen or the clipboard; control and bidi-override characters are shown as
+/// screen or the clipboard; control, bidi-override and directional-mark characters are shown as
 /// visible escapes, and line breaks and tabs become spaces.
 pub fn sanitize(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -128,7 +128,14 @@ pub fn sanitize(s: &str) -> String {
         match c {
             '\n' | '\r' | '\t' => out.push(' '),
             c if c.is_control()
-                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+                || matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{061c}'
+                ) =>
             {
                 out.push_str(&format!("\\u{{{:x}}}", c as u32));
             }
@@ -322,6 +329,16 @@ mod tests {
         let out = render_human(None, &resp(body), 80);
         let rules = out.lines().filter(|l| l.contains('─')).count();
         assert_eq!(rules, 1, "{out}");
+    }
+
+    #[test]
+    fn directional_marks_are_made_visible() {
+        let out = sanitize("a\u{200e}b\u{200f}c\u{61c}d");
+        assert!(
+            !out.contains('\u{200e}') && !out.contains('\u{200f}') && !out.contains('\u{61c}'),
+            "{out}"
+        );
+        assert!(out.contains("\\u{200e}"), "{out}");
     }
 
     #[test]

@@ -65,6 +65,9 @@ pub fn config(ctx: &mut Ctx, m: &ArgMatches) -> Result<i32> {
         Some(("set", sub)) => {
             let key = sub.get_one::<String>("key").expect("required");
             let value = sub.get_one::<String>("value").expect("required");
+            if key == "base-url" {
+                super::check_base_url(value)?;
+            }
             cfg.set(key, Some(value.clone()))?;
             cfg.save(&path)?;
             Ok(0)

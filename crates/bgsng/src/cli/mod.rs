@@ -24,8 +24,21 @@ const DEFAULT_WIDTH: usize = 100;
 /// The token travels to the base URL, so it must be https; plain http is allowed only
 /// to this machine (a mock server or a local proxy).
 pub(crate) fn check_base_url(raw: &str) -> Result<()> {
+    // The URL parser drops tabs and newlines and keeps user:pass@, so a value can read
+    // as one host and send to another. Refuse both before parsing.
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(Error::Usage(format!(
+            "base URL {:?} may not contain spaces or control characters",
+            render::sanitize(raw)
+        )));
+    }
     let url = reqwest::Url::parse(raw)
         .map_err(|e| Error::Usage(format!("base URL {raw:?} is not a URL: {e}")))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::Usage(format!(
+            "base URL {raw:?} may not contain a user name or password"
+        )));
+    }
     let host = url.host_str().unwrap_or("");
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let loopback = host.eq_ignore_ascii_case("localhost")
@@ -226,7 +239,7 @@ pub fn send_prepared(
         // A raw path no spec template matches: treat any DELETE or PUT, and any body
         // that asks to delete or discard, as destructive.
         None => safety::method_destroys(req.method) || safety::body_destroys(req.body.as_ref()),
-    };
+    } || safety::query_destroys(&req.url);
     if g.dry_run {
         let shown = Prepared {
             url: client::page_url(&req.url, g.per_page),
@@ -408,6 +421,21 @@ fn run_matched(ctx: &mut Ctx, matches: &ArgMatches, leaf: &ArgMatches) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_url_refuses_userinfo_and_control_characters() {
+        for bad in [
+            "https://api.bugsnag.com@attacker.example",
+            "https://user:pw@api.bugsnag.com",
+            "https://api.bugsnag.com\n.attacker.example",
+            "https://api.bugsnag.com\t",
+            " https://api.bugsnag.com",
+        ] {
+            assert!(check_base_url(bad).is_err(), "{bad:?} was accepted");
+        }
+        assert!(check_base_url("https://api.bugsnag.com").is_ok());
+        assert!(check_base_url("http://127.0.0.1:8080").is_ok());
+    }
 
     #[test]
     fn verbose_line_escapes_the_next_url() {

@@ -87,7 +87,7 @@ bgsng api PATCH /projects/ID/errors/ID --body '{"operation":"fix"}'
 
 ## Safety
 
-Destructive calls ask for confirmation at a terminal and need `--yes` otherwise. These are every `DELETE`, every `PUT` (it replaces the whole resource, such as a project's assignment rules or a SCIM user), a fixed list of operations such as data deletion requests and SCIM patches that can remove members, and error updates whose operation is `delete` or `discard`. Without a terminal and without `--yes`, bgsng exits 5 and sends nothing. `bgsng api` normalises its path (dropping empty segments, refusing `.` and `..`) and matches it against the spec, so a raw call is checked the same way; a raw call no template matches is still treated as destructive when it is a `DELETE` or `PUT` or its body asks to delete or discard. Path values such as `--error-id` may not be `.` or `..`.
+Destructive calls ask for confirmation at a terminal and need `--yes` otherwise. These are every `DELETE`, every `PUT` (it replaces the whole resource, such as a project's assignment rules or a SCIM user), a fixed list of operations such as data deletion requests and SCIM patches that can remove members, and error updates whose operation is `delete` or `discard`, whether that operation is in the body or the query string. Without a terminal and without `--yes`, bgsng exits 5 and sends nothing. `bgsng api` normalises its path (dropping empty segments, refusing `.` and `..`) and matches it against the spec, so a raw call is checked the same way; a raw call no template matches is still treated as destructive when it is a `DELETE` or `PUT` or its body asks to delete or discard. Path values such as `--error-id` may not be `.` or `..`.
 
 Text from the API is shown with control and bidirectional characters escaped, so an error message cannot rewrite your terminal. bgsng never follows a redirect (it would replay the call, token included, somewhere nobody asked for); a 3xx is reported as an error. It stops reading a response past 64 MiB, and a `--body` from a file or stdin past 10 MiB; `--body @path` reads only regular files.
 
@@ -101,7 +101,7 @@ bgsng config get [KEY]
 bgsng config unset KEY
 ```
 
-The file is `~/.config/bgsng/config.toml`, or the path in `BGSNG_CONFIG`. It holds no secrets and rejects unknown keys. Because the token is sent to the base URL, every base URL (flag, `BGSNG_BASE_URL` or config) must be https; plain http is accepted only for localhost and loopback addresses. Precedence, highest first: flag, environment (`BGSNG_PROJECT`, `BGSNG_ORG`, `BGSNG_BASE_URL`), config file.
+The file is `~/.config/bgsng/config.toml`, or the path in `BGSNG_CONFIG`. It holds no secrets and rejects unknown keys. Because the token is sent to the base URL, every base URL (flag, `BGSNG_BASE_URL` or config) must be https; plain http is accepted only for localhost and loopback addresses. A base URL with a user name or password (`https://a@b`), spaces or control characters is refused, since it can read as one host and send to another. Precedence, highest first: flag, environment (`BGSNG_PROJECT`, `BGSNG_ORG`, `BGSNG_BASE_URL`), config file.
 
 ## Exit codes
 
@@ -141,7 +141,7 @@ Keep the server name short (`bgsng`): Claude shows tools as `mcp__<server>__<too
 - **Bodies** are inline JSON; `@file` and stdin are not available.
 - **The base URL** is fixed when the server starts (`bgsng mcp --base-url URL`, `BGSNG_BASE_URL`, then config). No tool can change it for the running server.
 - **Signing in:** `auth_login` imports `BUGSNAG_AUTH_TOKEN` from the server's environment, as `auth login --from-env` does; the token is never a tool argument or in a result.
-- **Confirmation:** destructive tools (the same ones the CLI confirms) ask you through your client before anything is sent. So do `auth_logout`, `auth_login` when a token is already stored, `self_update` (but not `check`) and setting or removing the configured `base-url`, which later runs send the token to. A client that cannot ask gets a refusal; start the server with `bgsng mcp --allow-destructive` to allow those tools without asking, the MCP equivalent of `--yes`.
+- **Confirmation:** destructive tools (the same ones the CLI confirms) ask you through your client before anything is sent. So do `auth_logout`, `auth_login` when a token is already stored, `self_update` (but not `check`) setting or removing the configured `base-url`, which later runs send the token to (the prompt names the URL's real host), and an `api` write (POST or PATCH) whose path matches no known operation. A client that cannot ask gets a refusal; start the server with `bgsng mcp --allow-destructive` to allow those tools without asking, the MCP equivalent of `--yes`. That flag never covers a `base-url` change: only your own answer does. Cancelling a call while it waits for your answer counts as no.
 - **Protocol:** MCP 2025-11-25 and earlier, over newline-delimited JSON-RPC. A 2026-07-28 client that also speaks the older protocol falls back to it.
 
 ## Updating the spec

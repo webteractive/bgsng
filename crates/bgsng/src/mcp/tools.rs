@@ -231,6 +231,12 @@ pub fn input_schema(tool: &Tool) -> Value {
     })
 }
 
+/// Whether a boolean argument is set; `true` and `"true"` both count, as in `to_argv`.
+pub fn flag_set(args: &Map<String, Value>, key: &str) -> bool {
+    args.get(key)
+        .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"))
+}
+
 /// A JSON value as one argv string. Json args are always JSON text, so a body can
 /// never be `-` (stdin) or `@path` (a file).
 fn text(kind: &ArgKind, v: &Value) -> String {
@@ -263,8 +269,8 @@ pub fn to_argv(tool: &Tool, args: &Map<String, Value>) -> Result<Vec<String>> {
             continue;
         }
         let values: Vec<String> = match (&arg.kind, v) {
-            (ArgKind::Flag, v) => {
-                if v.as_bool() == Some(true) || v.as_str() == Some("true") {
+            (ArgKind::Flag, _) => {
+                if flag_set(args, &arg.prop()) {
                     argv.push(format!("--{}", arg.long.as_deref().unwrap_or(&arg.id)));
                 }
                 continue;

@@ -18,7 +18,9 @@ use crate::error::{Error, Result};
 use crate::safety::{self, Confirmer};
 use crate::version;
 
-use super::confirm::{AllowConfirmer, ElicitConfirmer, NoConfirmer, mcp_only_guard};
+use super::confirm::{
+    ASK_ONLY_HINT, AllowConfirmer, ElicitConfirmer, NoConfirmer, RESTART_HINT, mcp_only_guard,
+};
 use super::tools::{self, Tool};
 
 /// Newest first; the first is offered when the client asks for one we lack.
@@ -37,6 +39,8 @@ pub(crate) struct Channel {
     /// Requests that arrived while a server request was waiting for its answer.
     queue: VecDeque<Value>,
     next_id: u64,
+    /// The id of the tools/call being run, so a cancel for it ends a wait on the client.
+    pub(crate) current: Option<Value>,
 }
 
 fn error_msg(id: Value, code: i64, message: &str) -> Value {
@@ -50,6 +54,7 @@ impl Channel {
             writer,
             queue: VecDeque::new(),
             next_id: 0,
+            current: None,
         }
     }
 
@@ -101,7 +106,7 @@ impl Channel {
 
     /// Sends a request to the client and waits for its response. Pings are answered
     /// meanwhile, other requests are queued for later and notifications are dropped.
-    /// None when stdin ends first.
+    /// None when stdin ends first or the client cancels the current call.
     pub(crate) fn request(&mut self, method: &str, params: Value) -> Option<Value> {
         self.next_id += 1;
         let id = format!("bgsng-{}", self.next_id);
@@ -111,6 +116,13 @@ impl Channel {
             let msg = self.read()?;
             match (msg.get("method").and_then(Value::as_str), msg.get("id")) {
                 (None, Some(got)) if *got == json!(id) => return Some(msg),
+                // The client cancelled the call this question belongs to: a no.
+                (Some("notifications/cancelled"), None)
+                    if self.current.is_some()
+                        && self.current.as_ref() == msg["params"].get("requestId") =>
+                {
+                    return None;
+                }
                 (Some("ping"), Some(ping_id)) => {
                     let reply = json!({"jsonrpc": "2.0", "id": ping_id, "result": {}});
                     let _ = self.send(&reply);
@@ -171,7 +183,7 @@ impl Server {
             "initialize" => Ok(self.initialize(&params)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(self.list()),
-            "tools/call" => self.call(ctx, &params),
+            "tools/call" => self.call(ctx, &id, &params),
             _ => Err((-32601, format!("method not found: {method}"))),
         };
         Some(match result {
@@ -214,7 +226,12 @@ impl Server {
         json!({"tools": tools})
     }
 
-    fn call(&mut self, ctx: &mut Ctx, params: &Value) -> std::result::Result<Value, (i64, String)> {
+    fn call(
+        &mut self,
+        ctx: &mut Ctx,
+        id: &Value,
+        params: &Value,
+    ) -> std::result::Result<Value, (i64, String)> {
         let name = params["name"].as_str().unwrap_or("");
         let tool = self
             .tools
@@ -231,16 +248,25 @@ impl Server {
             Ok(argv) => argv,
             Err(e) => return Ok(json!({"content": [text_item(e.message())], "isError": true})),
         };
-        let confirmer: Box<dyn Confirmer> = if self.allow_destructive {
-            Box::new(AllowConfirmer)
-        } else if self.client.elicitation {
-            Box::new(ElicitConfirmer(self.chan.clone()))
-        } else {
-            Box::new(NoConfirmer)
+        let guard = match mcp_only_guard(&tool, &args, ctx) {
+            Ok(guard) => guard,
+            Err(e) => return Ok(json!({"content": [text_item(e.message())], "isError": true})),
         };
-        let ask = mcp_only_guard(&tool, &args, ctx);
-        let (code, mut out, err) = run_captured(ctx, argv, confirmer, ask.as_deref());
-        if code == 0 && tool.path == ["self-update"] && args.get("check") != Some(&json!(true)) {
+        // --allow-destructive stands in for --yes, but not for guards only the human
+        // may answer (moving the token's destination).
+        let ask_only = guard.as_ref().is_some_and(|g| g.ask_only);
+        let confirmer: Box<dyn Confirmer> =
+            match (self.allow_destructive && !ask_only, self.client.elicitation) {
+                (true, _) => Box::new(AllowConfirmer),
+                (false, true) => Box::new(ElicitConfirmer(self.chan.clone())),
+                (false, false) if ask_only => Box::new(NoConfirmer(ASK_ONLY_HINT)),
+                (false, false) => Box::new(NoConfirmer(RESTART_HINT)),
+            };
+        let what = guard.map(|g| g.what);
+        self.chan.borrow_mut().current = Some(id.clone());
+        let (code, mut out, err) = run_captured(ctx, argv, confirmer, what.as_deref());
+        self.chan.borrow_mut().current = None;
+        if code == 0 && tool.path == ["self-update"] && !tools::flag_set(&args, "check") {
             out.push_str(
                 "The running MCP server keeps the old version until your client restarts it.\n",
             );

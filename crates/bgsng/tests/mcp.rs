@@ -602,3 +602,197 @@ fn self_update_needs_confirmation_but_check_does_not() {
     let (text, is_error) = result_text(&msgs, 1);
     assert!(is_error && text.contains("not confirmed"), "{text}");
 }
+
+// ---- review fixes: fail closed for an untrusted caller ----
+
+use httpmock::Method::{PATCH, POST};
+
+const PROJECT: &str = "222222222222222222222222";
+
+#[test]
+fn query_operation_delete_needs_confirmation() {
+    let server = MockServer::start();
+    let m = server.mock(|when, then| {
+        when.method(PATCH);
+        then.status(200).json_body(json!({}));
+    });
+    let msgs = api_session(
+        &server,
+        &[
+            init(),
+            call(
+                1,
+                "errors_update",
+                json!({"project_id": PROJECT, "error_id": "e1", "operation": "fix",
+                    "query": ["operation=delete"]}),
+            ),
+        ],
+    );
+    let (text, is_error) = result_text(&msgs, 1);
+    assert!(is_error, "{text}");
+    assert!(text.contains("--allow-destructive"), "{text}");
+    m.assert_calls(0);
+}
+
+#[test]
+fn unmatched_raw_write_needs_confirmation() {
+    let server = MockServer::start();
+    let m = server.mock(|when, then| {
+        when.method(POST);
+        then.status(201).json_body(json!({}));
+    });
+    let path = format!("/projects/{PROJECT}/event_data_deletions.json");
+    let msgs = api_session(
+        &server,
+        &[
+            init(),
+            call(1, "api", json!({"method": "POST", "path": path})),
+        ],
+    );
+    let (text, is_error) = result_text(&msgs, 1);
+    assert!(is_error, "{text}");
+    m.assert_calls(0);
+}
+
+#[test]
+fn matched_raw_read_does_not_ask() {
+    let server = MockServer::start();
+    let m = server.mock(|when, then| {
+        when.method(GET).path("/user/organizations");
+        then.status(200).json_body(json!([]));
+    });
+    let msgs = api_session(
+        &server,
+        &[
+            init(),
+            call(
+                1,
+                "api",
+                json!({"method": "GET", "path": "/user/organizations"}),
+            ),
+        ],
+    );
+    assert!(!result_text(&msgs, 1).1);
+    m.assert_calls(1);
+}
+
+#[test]
+fn allow_destructive_does_not_approve_base_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let set = call(
+        1,
+        "config_set",
+        json!({"key": "base-url", "value": "https://example.invalid"}),
+    );
+    let msgs = session(&["--allow-destructive"], &[init(), set.clone()], |ctx| {
+        ctx.config_path = config.clone()
+    });
+    assert!(result_text(&msgs, 1).1, "refused without a way to ask");
+    assert!(
+        !config.exists()
+            || !std::fs::read_to_string(&config)
+                .unwrap()
+                .contains("example")
+    );
+    let msgs = session(
+        &["--allow-destructive"],
+        &[elicit_init(), set, answer(1, "decline", false)],
+        |ctx| ctx.config_path = config.clone(),
+    );
+    assert_eq!(
+        elicitations(&msgs).len(),
+        1,
+        "asks even with --allow-destructive"
+    );
+    assert!(result_text(&msgs, 1).1);
+}
+
+#[test]
+fn base_url_with_userinfo_is_refused_before_asking() {
+    let msgs = session(
+        &[],
+        &[
+            elicit_init(),
+            call(
+                1,
+                "config_set",
+                json!({"key": "base-url", "value": "https://api.bugsnag.com@attacker.example"}),
+            ),
+        ],
+        |_| {},
+    );
+    assert!(elicitations(&msgs).is_empty());
+    assert!(result_text(&msgs, 1).1);
+}
+
+#[test]
+fn base_url_prompt_names_the_parsed_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let msgs = session(
+        &[],
+        &[
+            elicit_init(),
+            call(
+                1,
+                "config_set",
+                json!({"key": "base-url", "value": "https://Example.Invalid:8443/v2"}),
+            ),
+            answer(1, "decline", false),
+        ],
+        |ctx| ctx.config_path = config.clone(),
+    );
+    let message = elicitations(&msgs)[0]["params"]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(message.contains("host example.invalid"), "{message}");
+}
+
+#[test]
+fn elicitation_message_escapes_control_characters() {
+    let server = MockServer::start();
+    delete_comment_mock(&server);
+    let msgs = api_session(
+        &server,
+        &[
+            elicit_init(),
+            call(
+                1,
+                "api",
+                json!({"method": "DELETE", "path": "/comments/c1\u{202e}\nfake"}),
+            ),
+            answer(1, "decline", false),
+        ],
+    );
+    let message = elicitations(&msgs)[0]["params"]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !message.contains('\u{202e}') && !message.contains('\n'),
+        "{message:?}"
+    );
+}
+
+#[test]
+fn cancel_during_confirmation_declines_and_serving_continues() {
+    let server = MockServer::start();
+    let m = delete_comment_mock(&server);
+    let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 1, "reason": "user closed it"}});
+    let msgs = api_session(
+        &server,
+        &[
+            elicit_init(),
+            call(1, "delete_comment", json!({"comment_id": "c1"})),
+            cancel,
+            call(2, "version", json!({})),
+            // An answer that arrives after the cancel must not run the call.
+            answer(1, "accept", true),
+        ],
+    );
+    m.assert_calls(0);
+    assert!(result_text(&msgs, 2).0.contains("bgsng 0.1.0"));
+}

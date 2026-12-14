@@ -38,6 +38,16 @@ pub fn body_destroys(body: Option<&Value>) -> bool {
 
 /// DELETE removes and PUT replaces the whole resource (assignment rules, grouping
 /// rulesets, SCIM users), so both always ask first.
+/// True when the URL's query asks for a destructive error operation. Bugsnag may read
+/// `operation` from the query as well as the body, so a delete must not hide there.
+pub fn query_destroys(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        u.query_pairs().any(|(k, v)| {
+            k.trim_end_matches("[]") == "operation" && DESTRUCTIVE_ERROR_OPS.contains(&v.as_ref())
+        })
+    })
+}
+
 pub fn method_destroys(method: Method) -> bool {
     matches!(method, Method::Delete | Method::Put)
 }
@@ -186,6 +196,24 @@ mod tests {
         }
         fn unavailable_hint(&self) -> String {
             "ask elsewhere".into()
+        }
+    }
+
+    #[test]
+    fn query_destroys_reads_operation_from_the_url() {
+        for url in [
+            "https://x/projects/p/errors/e?operation=delete",
+            "https://x/projects/p/errors?a=1&operation=discard",
+            "https://x/e?operation%5B%5D=delete",
+        ] {
+            assert!(query_destroys(url), "{url}");
+        }
+        for url in [
+            "https://x/e?operation=fix",
+            "https://x/e",
+            "https://x/e?op=delete",
+        ] {
+            assert!(!query_destroys(url), "{url}");
         }
     }
 

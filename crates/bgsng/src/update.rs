@@ -1,11 +1,12 @@
 //! `bgsng self-update`: replaces this binary with the latest published release.
 //!
-//! Downloads go through the gh CLI, so bgsng never holds a GitHub token. Releases are
-//! not code-signed: the checksum proves the download is whole, and the version the
-//! binary reports proves it is the release it claims to be (no rollback under a newer
-//! tag). Neither proves who built it; that rests on who can publish to the repository.
-//! shasum is called by absolute path so a planted copy earlier on PATH cannot vouch
-//! for a download.
+//! Downloads go through the gh CLI, so bgsng never holds a GitHub token, and
+//! nothing gh returns is trusted until it passes three checks: the checksum (the
+//! download is whole), an ssh-keygen signature from the release key whose public half
+//! is built in (who built it), and the version the binary reports (no rollback under a
+//! newer tag). Releases carry no Apple code signature. shasum, sh and ssh-keygen are
+//! called by absolute path so a planted copy earlier on PATH cannot vouch for a
+//! download.
 
 use std::path::{Path, PathBuf};
 
@@ -14,6 +15,60 @@ use crate::error::{Error, Result};
 pub const REPO: &str = "webteractive/bgsng";
 const GH: &str = "gh";
 const SHASUM: &str = "/usr/bin/shasum";
+const SH: &str = "/bin/sh";
+/// The public half of the release-signing key. install.sh carries the same line.
+pub const RELEASE_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC5DgLWfu3BhbVDmJXH3VLF4jF4RzieORH5gK4ZNfn3k";
+/// The ssh-keygen signature namespace, so a signature made for anything else with
+/// the same key cannot pass as a release.
+pub const NAMESPACE: &str = "bgsng-release";
+/// `ssh-keygen -Y verify` reads the signed bytes from stdin, which `Runner` does not
+/// pass, so a fixed script does the redirect; the paths arrive as $1..$3, never as
+/// script text.
+const VERIFY_SCRIPT: &str = "exec /usr/bin/ssh-keygen -Y verify -f \"$1\" -I bgsng-release -n bgsng-release -s \"$2\" < \"$3\"";
+
+/// Checks that `sig` is `key`'s signature over `file` in the release namespace.
+/// `dir` holds the allowed-signers file ssh-keygen needs; keep it apart from the
+/// download, so nothing the download put there can stand in for it. The file is
+/// created fresh, never through whatever already sits at its name.
+fn verify_signature(
+    runner: &dyn Runner,
+    dir: &Path,
+    key: &str,
+    file: &Path,
+    sig: &Path,
+) -> Result<()> {
+    use std::io::Write;
+    let signers = dir.join("allowed_signers");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&signers)
+        .and_then(|mut f| {
+            f.write_all(format!("{NAMESPACE} namespaces=\"{NAMESPACE}\" {key}\n").as_bytes())
+        })
+        .map_err(|e| Error::Update(format!("could not write {}: {e}", signers.display())))?;
+    let out = run(
+        runner,
+        SH,
+        &[
+            "-c",
+            VERIFY_SCRIPT,
+            "sh",
+            &signers.to_string_lossy(),
+            &sig.to_string_lossy(),
+            &file.to_string_lossy(),
+        ],
+    )?;
+    if out.ok {
+        Ok(())
+    } else {
+        Err(Error::Update(format!(
+            "{} is not signed by the bgsng release key; nothing was replaced",
+            file.file_name().unwrap_or_default().to_string_lossy()
+        )))
+    }
+}
 
 /// What an external command printed and whether it succeeded.
 #[derive(Debug, Clone, Default)]
@@ -164,14 +219,16 @@ pub fn self_update(runner: &dyn Runner, current: &str, exe: &Path, check: bool) 
     }
     let scratch = Scratch::new()?;
     let dir = scratch.0.to_string_lossy().into_owned();
-    // The release assets are the binary itself and its checksum: nothing to unpack,
-    // so nothing unverified is ever expanded onto disk.
+    // The release assets are the binary itself, its checksum and its signature:
+    // nothing to unpack, so nothing unverified is ever expanded onto disk.
     let asset = format!("bgsng-{}-macos-arm64", show(latest));
     let sum = format!("{asset}.sha256");
+    let sig = format!("{asset}.sig");
     gh(
         runner,
         &[
-            "release", "download", &tag, "--repo", REPO, "-p", &asset, "-p", &sum, "-D", &dir,
+            "release", "download", &tag, "--repo", REPO, "-p", &asset, "-p", &sum, "-p", &sig,
+            "-D", &dir,
         ],
         "download the release",
     )?;
@@ -190,7 +247,12 @@ pub fn self_update(runner: &dyn Runner, current: &str, exe: &Path, check: bool) 
             "checksum mismatch for {asset}; nothing was replaced"
         )));
     }
-    // The checksum says the download is whole, not which version it is: an older
+    // The checksum says the download is whole, not who built it: anyone who can
+    // publish a release can publish a matching checksum. The signature is what ties
+    // the binary to the release key, and it is checked before the binary ever runs.
+    let trust = Scratch::new()?;
+    verify_signature(runner, &trust.0, RELEASE_KEY, &new, &scratch.0.join(&sig))?;
+    // Neither says which version it is: an older
     // bgsng published under a newer tag would roll back.
     let unreadable = |e: std::io::Error| Error::Update(format!("could not run the download: {e}"));
     {
@@ -251,14 +313,22 @@ mod tests {
     use std::cell::RefCell;
 
     const HASH: &str = "abc123";
+    const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
 
-    /// Plays gh and shasum; any other program (codesign included) fails the test.
+    /// Plays gh, shasum and the ssh-keygen check; any other program (codesign
+    /// included) fails the test.
     /// `latest` is the tag gh reports.
     struct Fake {
         latest: String,
         sha_file: String,
         gh_missing: bool,
         download_symlink: bool,
+        /// A file the download plants a symlink to, named as ssh-keygen's trust file.
+        plant_signers: Option<PathBuf>,
+        /// Whether ssh-keygen accepts the downloaded signature.
+        sig_valid: bool,
+        /// The allowed-signers file ssh-keygen was given.
+        signers: RefCell<String>,
         /// What the downloaded binary says when run with --version.
         new_version: String,
         calls: RefCell<Vec<String>>,
@@ -271,6 +341,9 @@ mod tests {
                 sha_file: format!("{HASH}\n"),
                 gh_missing: false,
                 download_symlink: false,
+                plant_signers: None,
+                sig_valid: true,
+                signers: RefCell::new(String::new()),
                 new_version: latest.trim_start_matches('v').into(),
                 calls: RefCell::new(Vec::new()),
             }
@@ -296,7 +369,7 @@ mod tests {
             match (program, args) {
                 (GH, _) if self.gh_missing => Err(std::io::ErrorKind::NotFound.into()),
                 (GH, ["release", "view", ..]) => ok(&format!("{}\n", self.latest)),
-                // The release assets are the binary itself and its checksum.
+                // The release assets are the binary, its checksum and its signature.
                 (
                     GH,
                     [
@@ -309,11 +382,19 @@ mod tests {
                         bin,
                         "-p",
                         sum,
+                        "-p",
+                        sig,
                         "-D",
                         dir,
                     ],
                 ) => {
                     assert_eq!(*sum, format!("{bin}.sha256"));
+                    assert_eq!(*sig, format!("{bin}.sig"));
+                    std::fs::write(Path::new(dir).join(sig), "SIG").unwrap();
+                    if let Some(victim) = &self.plant_signers {
+                        std::os::unix::fs::symlink(victim, Path::new(dir).join("allowed_signers"))
+                            .unwrap();
+                    }
                     let path = Path::new(dir).join(bin);
                     if self.download_symlink {
                         let target = Path::new(dir).join("elsewhere");
@@ -326,6 +407,13 @@ mod tests {
                     ok("")
                 }
                 (SHASUM, ["-a", "256", file]) => ok(&format!("{HASH}  {file}\n")),
+                (SH, ["-c", script, "sh", signers, _sig, _file]) if *script == VERIFY_SCRIPT => {
+                    *self.signers.borrow_mut() = std::fs::read_to_string(signers).unwrap();
+                    Ok(Output {
+                        ok: self.sig_valid,
+                        ..Default::default()
+                    })
+                }
                 (bin, ["--version"]) if bin.contains("bgsng-update") => ok(&format!(
                     "bgsng {} (abc1234, 2026-12-10)\n",
                     self.new_version
@@ -428,12 +516,12 @@ mod tests {
     }
 
     #[test]
-    fn downloads_exactly_the_binary_and_its_checksum() {
+    fn downloads_exactly_the_binary_its_checksum_and_signature() {
         let (_d, exe) = installed();
         let fake = Fake::new("v0.2.0");
         self_update(&fake, "0.1.0", &exe, false).unwrap();
         assert!(
-            fake.called("-p bgsng-0.2.0-macos-arm64 -p bgsng-0.2.0-macos-arm64.sha256 -D"),
+            fake.called("-p bgsng-0.2.0-macos-arm64 -p bgsng-0.2.0-macos-arm64.sha256 -p bgsng-0.2.0-macos-arm64.sig -D"),
             "{:?}",
             fake.calls.borrow()
         );
@@ -488,8 +576,8 @@ mod tests {
     }
 
     #[test]
-    fn downloads_are_checked_by_checksum_and_version_only() {
-        // No code signature is involved: an ad-hoc or unsigned build updates like any other.
+    fn downloads_are_checked_by_checksum_signature_and_version() {
+        // No Apple code signature is involved: an ad-hoc build updates like any other.
         let (_d, exe) = installed();
         let fake = Fake::new("v0.2.0");
         self_update(&fake, "0.1.0", &exe, false).unwrap();
@@ -498,7 +586,98 @@ mod tests {
             calls.iter().any(|c| c.starts_with("/usr/bin/shasum")),
             "{calls:?}"
         );
+        assert!(
+            calls.iter().any(|c| c.starts_with("/bin/sh -c")),
+            "{calls:?}"
+        );
         assert!(calls.iter().any(|c| c.ends_with("--version")), "{calls:?}");
         assert!(!calls.iter().any(|c| c.contains("codesign")), "{calls:?}");
+    }
+
+    #[test]
+    fn a_bad_signature_refuses_before_running_the_download() {
+        let (_d, exe) = installed();
+        let mut fake = Fake::new("v0.2.0");
+        fake.sig_valid = false;
+        let err = self_update(&fake, "0.1.0", &exe, false).unwrap_err();
+        assert!(err.message().contains("release key"), "{err:?}");
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "OLD");
+        assert!(!fake.called("--version"), "ran an unverified download");
+    }
+
+    #[test]
+    fn the_signature_is_checked_against_the_embedded_release_key() {
+        let (_d, exe) = installed();
+        let fake = Fake::new("v0.2.0");
+        self_update(&fake, "0.1.0", &exe, false).unwrap();
+        assert_eq!(
+            *fake.signers.borrow(),
+            format!("bgsng-release namespaces=\"bgsng-release\" {RELEASE_KEY}\n")
+        );
+    }
+
+    #[test]
+    fn ssh_keygen_accepts_only_the_right_key_over_the_right_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let keygen = |args: &[&str]| {
+            let out = std::process::Command::new(SSH_KEYGEN)
+                .args(args)
+                .current_dir(d)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        keygen(&["-q", "-t", "ed25519", "-N", "", "-C", "t", "-f", "good"]);
+        keygen(&["-q", "-t", "ed25519", "-N", "", "-C", "t", "-f", "other"]);
+        std::fs::write(d.join("bin"), "release bytes").unwrap();
+        std::fs::write(d.join("tampered"), "release bytes!").unwrap();
+        keygen(&["-Y", "sign", "-q", "-f", "good", "-n", NAMESPACE, "bin"]);
+        keygen(&[
+            "-Y",
+            "sign",
+            "-q",
+            "-f",
+            "good",
+            "-n",
+            "other",
+            "-O",
+            "hashalg=sha512",
+            "tampered",
+        ]);
+        let key = |name: &str| {
+            let public = std::fs::read_to_string(d.join(format!("{name}.pub"))).unwrap();
+            public
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let check = |key: &str, file: &str, sig: &str| {
+            verify_signature(&SystemRunner, d, key, &d.join(file), &d.join(sig)).is_ok()
+        };
+        assert!(check(&key("good"), "bin", "bin.sig"));
+        assert!(!check(&key("good"), "tampered", "bin.sig"), "other bytes");
+        assert!(!check(&key("other"), "bin", "bin.sig"), "another key");
+        assert!(
+            !check(&key("good"), "tampered", "tampered.sig"),
+            "another namespace"
+        );
+    }
+
+    #[test]
+    fn the_trust_file_is_not_written_where_the_download_can_reach() {
+        let (dir, exe) = installed();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "VICTIM").unwrap();
+        let mut fake = Fake::new("v0.2.0");
+        fake.plant_signers = Some(victim.clone());
+        let _ = self_update(&fake, "0.1.0", &exe, false);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "VICTIM");
     }
 }

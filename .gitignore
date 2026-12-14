@@ -10,5 +10,9 @@
 *.mobileprovision
 *.provisionprofile
 AuthKey_*
+# SSH-format private keys, such as the release-signing key (its .pub is public).
+*ed25519
+id_*
+!*.pub
 .env
 .env.*

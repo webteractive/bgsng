@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Releases bgsng: checks, tag, arm64 binary and checksum on a GitHub release, then
-# installs the published build.
+# Releases bgsng: checks, tag, arm64 binary with its checksum and signature on a
+# GitHub release, then installs the published build.
 #
 # It makes no commits. Bump the version in Cargo.toml, commit and push that like any
 # change (so the push gates and reviews see it), and get a GO from /prepare-for-release
@@ -16,6 +16,9 @@ cd "$ROOT"
 
 # install.sh and self-update accept only x.y.z tags.
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version must look like 1.2.3, got $VERSION"
+# The signing key must be the one install.sh and self-update trust, or every install
+# of this release would be refused.
+check_release_key "$ROOT"
 [ "$(git rev-parse --abbrev-ref HEAD)" = main ] || die "release from main"
 git diff --quiet && git diff --cached --quiet || die "the working tree is not clean"
 [ -z "$(git tag -l "v$VERSION")" ] || die "tag v$VERSION already exists"
@@ -37,8 +40,9 @@ BGSNG_GIT_SHA="$(git rev-parse --short HEAD)" BGSNG_BUILD_DATE="$(date -u +%Y-%m
   scripts/package.sh "$VERSION"
 git tag "v$VERSION"
 git push origin "v$VERSION"
-gh release create "v$VERSION" "dist/bgsng-$VERSION-macos-arm64" "dist/bgsng-$VERSION-macos-arm64.sha256" \
-  --repo "$REPO" --title "bgsng $VERSION" --notes "bgsng $VERSION for macOS on Apple Silicon. Install with install.sh or bgsng self-update; the .sha256 file is the binary's checksum."
+OUT="dist/bgsng-$VERSION-macos-arm64"
+gh release create "v$VERSION" "$OUT" "$OUT.sha256" "$OUT.sig" \
+  --repo "$REPO" --title "bgsng $VERSION" --notes "bgsng $VERSION for macOS on Apple Silicon. Install with install.sh or bgsng self-update, which check the .sha256 checksum and the .sig signature (ssh-keygen, namespace bgsng-release) against the release key they carry."
 
 # Install the published artifact, not the local build, then clear release output
 # (releases rule).

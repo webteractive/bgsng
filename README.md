@@ -15,7 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/webteractive/bgsng/main/install.sh 
 bgsng self-update            # later: replace it with the newest release (--check only reports)
 ```
 
-`install.sh` downloads the newest release into `~/.local/bin`. A release is the binary itself plus its SHA-256 checksum, so there is nothing to unpack. Releases are not code-signed or notarized. `install.sh` and `self-update` download through gh, which does not mark the file as quarantined, so macOS runs it; a copy downloaded in a browser is quarantined and macOS refuses to open it, so install with the script instead. Both check the checksum and that the binary reports the release's exact version (so an older build under a newer tag cannot roll you back), and replace nothing when a check fails. The checksum comes from the same release as the binary, so it proves the download is whole, not who built it. `self-update` will not replace a cargo build under `target/`.
+`install.sh` downloads the newest release into `~/.local/bin`. A release is the binary itself plus its SHA-256 checksum and a signature, so there is nothing to unpack. Releases carry no Apple code signature and are not notarized. `install.sh` and `self-update` download through gh, which does not mark the file as quarantined, so macOS runs it; a copy downloaded in a browser is quarantined and macOS refuses to open it, so install with the script instead. Before the binary ever runs, both check the checksum (the download is whole) and the signature, an `ssh-keygen -Y sign` signature in the `bgsng-release` namespace, against the release key's public half that they carry (it was made with that key, so someone who can only publish to the repository cannot pass off a build of their own). Then they check that the binary reports the release's exact version (so an older build under a newer tag cannot roll you back). They replace nothing when a check fails. `self-update` will not replace a cargo build under `target/`.
 
 From source, with Rust (rustup picks up the pinned 1.92 from `rust-toolchain.toml`):
 
@@ -108,7 +108,7 @@ The file is `~/.config/bgsng/config.toml`, or the path in `BGSNG_CONFIG`. It hol
 | Code | Meaning |
 |---|---|
 | 0 | OK |
-| 1 | API error (4xx/5xx other than 401 and 429), `config get` of an unset key, or `self-update` refused a download (checksum or version) |
+| 1 | API error (4xx/5xx other than 401 and 429), `config get` of an unset key, or `self-update` refused a download (checksum, signature or version) |
 | 2 | Usage: bad flag, missing value, unknown or ambiguous name |
 | 3 | No token, or Bugsnag rejected it (401); also `auth status` and `doctor` when the token is missing or rejected |
 | 4 | Still rate-limited after the retries |
@@ -155,6 +155,8 @@ cargo test --workspace   # tests pin the shortcut operations and the command nam
 
 ## Releasing
 
+Releases are signed with an ed25519 key file kept outside the repository, `~/.config/bgsng-release/release-ed25519` unless `BGSNG_RELEASE_KEY_FILE` names another. Its public half is `RELEASE_KEY` in `install.sh` and `crates/bgsng/src/update.rs`, and a test keeps the two equal. Losing the key means changing both: installs of older versions would then refuse every new release, and their users would have to reinstall with `install.sh`.
+
 1. Bump `version` in `Cargo.toml`, run `cargo update -p bgsng --offline`, then commit and push it like any change.
 2. Review everything since the last release tag for security issues, and continue only once nothing is open.
 3. Run:
@@ -163,7 +165,7 @@ cargo test --workspace   # tests pin the shortcut operations and the command nam
 scripts/release.sh 0.2.0
 ```
 
-`release.sh` makes no commits. Before changing anything it checks the version is plain `x.y.z` and matches `Cargo.toml`, that HEAD is a clean, pushed `main`, the tag is unused and the `gh` account can see the repository. Then it runs fmt, clippy, the tests and `cargo deny`, builds an arm64 binary with the builder's folders remapped out of its embedded source paths, refuses it if `scripts/check-private.sh` still finds the builder's home path, username, git email or hostname in it, writes the checksum, and only then tags HEAD, pushes the tag, creates the GitHub release and installs the published build with `install.sh`. `git tag` makes a plain tag, which records no tagger.
+`release.sh` makes no commits. Before changing anything it checks the version is plain `x.y.z`, that the release key file is the key `install.sh` trusts, that the version matches `Cargo.toml`, that HEAD is a clean, pushed `main`, the tag is unused and the `gh` account can see the repository. Then it runs fmt, clippy, the tests and `cargo deny`, builds an arm64 binary with the builder's folders remapped out of its embedded source paths, refuses it if `scripts/check-private.sh` still finds the builder's home path, username, git email or hostname in it, writes the checksum, signs the binary and checks the signature the way `install.sh` will, and only then tags HEAD, pushes the tag, creates the GitHub release and installs the published build with `install.sh`. `git tag` makes a plain tag, which records no tagger.
 
 ## Security
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Releases bgsng: checks, tag, signed and notarized arm64 binary, GitHub release, then
+# Releases bgsng: checks, tag, arm64 binary and checksum on a GitHub release, then
 # installs the published build.
 #
 # It makes no commits. Bump the version in Cargo.toml, commit and push that like any
@@ -12,13 +12,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO=webteractive/bgsng
 VERSION=${1:?usage: release.sh <version>, e.g. 0.1.0}
 cd "$ROOT"
-. scripts/signing.sh
+. scripts/build-env.sh
 
 # install.sh and self-update accept only x.y.z tags.
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version must look like 1.2.3, got $VERSION"
-resolve_identity >/dev/null
-xcrun notarytool history --keychain-profile "${BGSNG_NOTARY_PROFILE:-notary}" >/dev/null 2>&1 \
-  || die "notary keychain profile is missing or rejected"
 [ "$(git rev-parse --abbrev-ref HEAD)" = main ] || die "release from main"
 git diff --quiet && git diff --cached --quiet || die "the working tree is not clean"
 [ -z "$(git tag -l "v$VERSION")" ] || die "tag v$VERSION already exists"
@@ -35,13 +32,13 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo deny check
-# Package before tagging, so a notarization failure leaves no tag behind.
+# Package before tagging, so a failed build leaves no tag behind.
 BGSNG_GIT_SHA="$(git rev-parse --short HEAD)" BGSNG_BUILD_DATE="$(date -u +%Y-%m-%d)" \
   scripts/package.sh "$VERSION"
 git tag "v$VERSION"
 git push origin "v$VERSION"
 gh release create "v$VERSION" "dist/bgsng-$VERSION-macos-arm64" "dist/bgsng-$VERSION-macos-arm64.sha256" \
-  --repo "$REPO" --title "bgsng $VERSION" --notes "bgsng CLI $VERSION (macOS arm64, Developer ID signed and notarized)."
+  --repo "$REPO" --title "bgsng $VERSION" --notes "bgsng $VERSION for macOS on Apple Silicon. Install with install.sh or bgsng self-update; the .sha256 file is the binary's checksum."
 
 # Install the published artifact, not the local build, then clear release output
 # (releases rule).

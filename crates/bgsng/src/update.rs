@@ -1,10 +1,11 @@
 //! `bgsng self-update`: replaces this binary with the latest published release.
 //!
-//! The repository is private, so downloads go through the gh CLI and its login;
-//! bgsng never holds a GitHub token. The checksum proves the download is whole, and
-//! the code signature proves who built it: an intact Developer ID signature from the
-//! same team as the running copy. System tools are called by absolute path so a
-//! planted `codesign` earlier on PATH cannot vouch for a binary.
+//! Downloads go through the gh CLI, so bgsng never holds a GitHub token. Releases are
+//! not code-signed: the checksum proves the download is whole, and the version the
+//! binary reports proves it is the release it claims to be (no rollback under a newer
+//! tag). Neither proves who built it; that rests on who can publish to the repository.
+//! shasum is called by absolute path so a planted copy earlier on PATH cannot vouch
+//! for a download.
 
 use std::path::{Path, PathBuf};
 
@@ -12,10 +13,7 @@ use crate::error::{Error, Result};
 
 pub const REPO: &str = "webteractive/bgsng";
 const GH: &str = "gh";
-const CODESIGN: &str = "/usr/bin/codesign";
 const SHASUM: &str = "/usr/bin/shasum";
-const IDENTIFIER: &str = "dev.webteractive.bgsng";
-const DEVELOPER_ID: &str = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
 
 /// What an external command printed and whether it succeeded.
 #[derive(Debug, Clone, Default)]
@@ -125,19 +123,6 @@ fn gh(runner: &dyn Runner, args: &[&str], what: &str) -> Result<Output> {
     }
 }
 
-/// The team that signed `path`, or "" when it has none.
-fn team(runner: &dyn Runner, path: &Path) -> Result<String> {
-    let out = run(runner, CODESIGN, &["-dv", &path.to_string_lossy()])?;
-    let text = format!("{}{}", out.stdout, out.stderr);
-    Ok(text
-        .lines()
-        .find_map(|l| l.strip_prefix("TeamIdentifier="))
-        .map(str::trim)
-        .filter(|t| !t.is_empty() && *t != "not set")
-        .unwrap_or("")
-        .to_string())
-}
-
 /// A binary under a cargo `target/` directory is a development build; updating it
 /// from a release would silently replace work in progress.
 fn is_cargo_build(exe: &Path) -> bool {
@@ -177,25 +162,10 @@ pub fn self_update(runner: &dyn Runner, current: &str, exe: &Path, check: bool) 
             exe.display()
         )));
     }
-    // The running copy's team is the anchor every download is checked against. Without
-    // one (an ad-hoc or unsigned build) any Developer ID would pass, so refuse.
-    let old_team = team(runner, exe)?;
-    if old_team.is_empty() {
-        return Err(Error::Update(
-            "this bgsng is not Developer ID signed, so there is no team to check a download against; install a release with install.sh".into(),
-        ));
-    }
-    // It goes into a code requirement below, so only plain letters and digits.
-    if old_team.len() > 20 || !old_team.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Err(Error::Update(format!(
-            "unexpected team identifier {old_team:?} on this bgsng; nothing was replaced"
-        )));
-    }
-
     let scratch = Scratch::new()?;
     let dir = scratch.0.to_string_lossy().into_owned();
-    // The release assets are the signed binary itself and its checksum: nothing to
-    // unpack, so nothing unverified is ever expanded onto disk.
+    // The release assets are the binary itself and its checksum: nothing to unpack,
+    // so nothing unverified is ever expanded onto disk.
     let asset = format!("bgsng-{}-macos-arm64", show(latest));
     let sum = format!("{asset}.sha256");
     gh(
@@ -220,23 +190,8 @@ pub fn self_update(runner: &dyn Runner, current: &str, exe: &Path, check: bool) 
             "checksum mismatch for {asset}; nothing was replaced"
         )));
     }
-    // The identifier as well as the team: the same team signs other tools, and any of
-    // them published as a bgsng release would otherwise pass.
-    let requirement = format!(
-        r#"-R={DEVELOPER_ID} and identifier "{IDENTIFIER}" and certificate leaf[subject.OU] = "{old_team}""#
-    );
-    let verified = run(
-        runner,
-        CODESIGN,
-        &["--verify", "--strict", &requirement, &new.to_string_lossy()],
-    )?;
-    if !verified.ok {
-        return Err(Error::Update(format!(
-            "the downloaded binary is not bgsng Developer ID signed by team {old_team}, or its signature is broken; nothing was replaced"
-        )));
-    }
-    // The signature says who built it, not which version: an older signed bgsng
-    // published under a newer tag would roll back. Running it is safe once verified.
+    // The checksum says the download is whole, not which version it is: an older
+    // bgsng published under a newer tag would roll back.
     let unreadable = |e: std::io::Error| Error::Update(format!("could not run the download: {e}"));
     {
         use std::os::unix::fs::PermissionsExt;
@@ -297,13 +252,11 @@ mod tests {
 
     const HASH: &str = "abc123";
 
-    /// Plays gh, shasum and codesign. `latest` is the tag gh reports.
+    /// Plays gh and shasum; any other program (codesign included) fails the test.
+    /// `latest` is the tag gh reports.
     struct Fake {
         latest: String,
         sha_file: String,
-        signed: bool,
-        new_team: String,
-        old_team: String,
         gh_missing: bool,
         download_symlink: bool,
         /// What the downloaded binary says when run with --version.
@@ -316,9 +269,6 @@ mod tests {
             Fake {
                 latest: latest.into(),
                 sha_file: format!("{HASH}\n"),
-                signed: true,
-                new_team: "TEAM1".into(),
-                old_team: "TEAM1".into(),
                 gh_missing: false,
                 download_symlink: false,
                 new_version: latest.trim_start_matches('v').into(),
@@ -346,7 +296,7 @@ mod tests {
             match (program, args) {
                 (GH, _) if self.gh_missing => Err(std::io::ErrorKind::NotFound.into()),
                 (GH, ["release", "view", ..]) => ok(&format!("{}\n", self.latest)),
-                // The release assets are the signed binary itself and its checksum.
+                // The release assets are the binary itself and its checksum.
                 (
                     GH,
                     [
@@ -376,33 +326,6 @@ mod tests {
                     ok("")
                 }
                 (SHASUM, ["-a", "256", file]) => ok(&format!("{HASH}  {file}\n")),
-                (CODESIGN, ["--verify", "--strict", req, _]) => {
-                    // Plays codesign evaluating the requirement: Developer ID, and the
-                    // pinned team when one is named.
-                    let pinned = req
-                        .split("subject.OU] = \"")
-                        .nth(1)
-                        .and_then(|r| r.split('"').next());
-                    let team_ok = pinned.is_none_or(|t| t == self.new_team);
-                    Ok(Output {
-                        ok: self.signed && team_ok,
-                        ..Default::default()
-                    })
-                }
-                (CODESIGN, ["-dv", path]) => {
-                    let team = if path.contains("bgsng-update") {
-                        &self.new_team
-                    } else {
-                        &self.old_team
-                    };
-                    Ok(Output {
-                        ok: true,
-                        stdout: String::new(),
-                        stderr: format!(
-                            "Identifier=dev.webteractive.bgsng\nTeamIdentifier={team}\n"
-                        ),
-                    })
-                }
                 (bin, ["--version"]) if bin.contains("bgsng-update") => ok(&format!(
                     "bgsng {} (abc1234, 2026-12-10)\n",
                     self.new_version
@@ -472,7 +395,7 @@ mod tests {
             }
         );
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "NEW");
-        assert!(fake.called("/usr/bin/codesign --verify --strict"));
+        assert!(!fake.called("codesign"), "{:?}", fake.calls.borrow());
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -492,59 +415,6 @@ mod tests {
     }
 
     #[test]
-    fn unsigned_download_refuses() {
-        let (_d, exe) = installed();
-        let mut fake = Fake::new("v0.2.0");
-        fake.signed = false;
-        let err = self_update(&fake, "0.1.0", &exe, false).unwrap_err();
-        assert!(err.message().contains("Developer ID"), "{err:?}");
-        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "OLD");
-    }
-
-    #[test]
-    fn a_different_team_refuses() {
-        let (_d, exe) = installed();
-        let mut fake = Fake::new("v0.2.0");
-        fake.new_team = "OTHER".into();
-        let err = self_update(&fake, "0.1.0", &exe, false).unwrap_err();
-        assert!(err.message().contains("team"), "{err:?}");
-        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "OLD");
-    }
-
-    #[test]
-    fn an_unsigned_install_is_not_replaced() {
-        let (_d, exe) = installed();
-        let mut fake = Fake::new("v0.2.0");
-        fake.old_team = "not set".into();
-        let err = self_update(&fake, "0.1.0", &exe, false).unwrap_err();
-        assert!(err.message().contains("install.sh"), "{err:?}");
-        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "OLD");
-        assert!(!fake.called("download"), "refused before downloading");
-    }
-
-    #[test]
-    fn the_team_is_pinned_in_the_verified_requirement() {
-        let (_d, exe) = installed();
-        let fake = Fake::new("v0.2.0");
-        self_update(&fake, "0.1.0", &exe, false).unwrap();
-        assert!(
-            fake.called(r#"certificate leaf[subject.OU] = "TEAM1""#),
-            "{:?}",
-            fake.calls.borrow()
-        );
-    }
-
-    #[test]
-    fn a_team_id_that_is_not_plain_letters_and_digits_is_refused() {
-        let (_d, exe) = installed();
-        let mut fake = Fake::new("v0.2.0");
-        fake.old_team = r#"X" or anchor trusted"#.into();
-        let err = self_update(&fake, "0.1.0", &exe, false).unwrap_err();
-        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "OLD", "{err:?}");
-        assert!(!fake.called("download"), "refused before downloading");
-    }
-
-    #[test]
     fn a_planted_symlink_at_the_staging_name_is_not_followed() {
         let (dir, exe) = installed();
         let victim = dir.path().join("victim");
@@ -558,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn downloads_exactly_the_signed_binary_and_its_checksum() {
+    fn downloads_exactly_the_binary_and_its_checksum() {
         let (_d, exe) = installed();
         let fake = Fake::new("v0.2.0");
         self_update(&fake, "0.1.0", &exe, false).unwrap();
@@ -577,7 +447,7 @@ mod tests {
         fake.download_symlink = true;
         assert!(self_update(&fake, "0.1.0", &exe, false).is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "OLD");
-        assert!(!fake.called("--verify"), "checked a symlink's target");
+        assert!(!fake.called("--version"), "ran a symlink's target");
     }
 
     #[test]
@@ -605,20 +475,8 @@ mod tests {
     }
 
     #[test]
-    fn the_identifier_is_pinned_in_the_verified_requirement() {
-        let (_d, exe) = installed();
-        let fake = Fake::new("v0.2.0");
-        self_update(&fake, "0.1.0", &exe, false).unwrap();
-        assert!(
-            fake.called(r#"identifier "dev.webteractive.bgsng""#),
-            "{:?}",
-            fake.calls.borrow()
-        );
-    }
-
-    #[test]
     fn a_binary_that_reports_another_version_is_refused() {
-        // An older signed bgsng published under a newer tag would roll back.
+        // An older bgsng published under a newer tag would roll back.
         for reported in ["0.1.0", "0.2.1", "garbage"] {
             let (_d, exe) = installed();
             let mut fake = Fake::new("v0.2.0");
@@ -627,5 +485,20 @@ mod tests {
             assert!(err.message().contains("reports"), "{reported}: {err:?}");
             assert_eq!(std::fs::read_to_string(&exe).unwrap(), "OLD");
         }
+    }
+
+    #[test]
+    fn downloads_are_checked_by_checksum_and_version_only() {
+        // No code signature is involved: an ad-hoc or unsigned build updates like any other.
+        let (_d, exe) = installed();
+        let fake = Fake::new("v0.2.0");
+        self_update(&fake, "0.1.0", &exe, false).unwrap();
+        let calls = fake.calls.borrow();
+        assert!(
+            calls.iter().any(|c| c.starts_with("/usr/bin/shasum")),
+            "{calls:?}"
+        );
+        assert!(calls.iter().any(|c| c.ends_with("--version")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("codesign")), "{calls:?}");
     }
 }

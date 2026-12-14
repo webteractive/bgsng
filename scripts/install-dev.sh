@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copies the signed dev build into ~/.local/bin and prints its version.
+# Copies the dev build into ~/.local/bin and prints its version.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ -x "$ROOT/dist/bgsng" ] || { echo "install-dev: run scripts/build-dev.sh first" >&2; exit 1; }

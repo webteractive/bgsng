@@ -1,6 +1,4 @@
-//! install.sh against a fake gh: refusals that must happen before anything is
-//! installed. A real signed release cannot be made here, so the happy path is
-//! covered by the release itself (scripts/release.sh installs with it).
+//! install.sh against a fake gh that serves a shell script as the release binary.
 
 use std::path::Path;
 use std::process::Command;
@@ -54,7 +52,7 @@ impl Run {
     }
 }
 
-fn install(tag: &str, team: Option<&str>, binary: &str, wrong_sum: bool) -> Run {
+fn install(tag: &str, binary: &str, wrong_sum: bool) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
     let home = tmp.path().join("home");
@@ -62,16 +60,13 @@ fn install(tag: &str, team: Option<&str>, binary: &str, wrong_sum: bool) -> Run 
     std::fs::create_dir_all(&home).unwrap();
     fake_gh(&bin, tag, binary, wrong_sum);
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
-    let mut cmd = Command::new("bash");
-    cmd.arg(script)
+    let out = Command::new("bash")
+        .arg(script)
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", &home)
-        .env_remove("BGSNG_TEAM_ID")
-        .stdin(std::process::Stdio::null());
-    if let Some(team) = team {
-        cmd.env("BGSNG_TEAM_ID", team);
-    }
-    let out = cmd.output().unwrap();
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
     let text =
         String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
     Run {
@@ -81,23 +76,32 @@ fn install(tag: &str, team: Option<&str>, binary: &str, wrong_sum: bool) -> Run 
     }
 }
 
-/// A first install with the team pinned, so the checks after download are reached.
-fn pinned(binary: &str, wrong_sum: bool) -> Run {
-    install("v9.9.9", Some("ABCDE12345"), binary, wrong_sum)
+/// A stand-in release binary that reports `version`.
+fn reporting(version: &str) -> String {
+    format!("#!/bin/sh\necho \"bgsng {version} (abc1234, 2026-12-14)\"\n")
 }
 
 #[test]
-fn an_unsigned_binary_is_refused() {
-    let r = pinned("not a binary", false);
-    assert!(!r.ok, "{}", r.text);
-    assert!(r.downloaded(), "{}", r.text);
-    assert!(r.text.contains("Developer ID"), "{}", r.text);
-    assert!(!r.installed());
+fn installs_a_release_that_reports_its_tag() {
+    let r = install("v9.9.9", &reporting("9.9.9"), false);
+    assert!(r.ok, "{}", r.text);
+    assert!(r.installed());
+    assert!(r.text.contains("bgsng 9.9.9"), "{}", r.text);
+}
+
+#[test]
+fn a_binary_that_reports_another_version_is_refused() {
+    for binary in [reporting("9.9.8"), "not a binary".to_string()] {
+        let r = install("v9.9.9", &binary, false);
+        assert!(!r.ok, "{}", r.text);
+        assert!(r.text.contains("reports version"), "{}", r.text);
+        assert!(!r.installed());
+    }
 }
 
 #[test]
 fn a_checksum_mismatch_is_refused() {
-    let r = pinned("not a binary", true);
+    let r = install("v9.9.9", &reporting("9.9.9"), true);
     assert!(!r.ok, "{}", r.text);
     assert!(r.text.contains("checksum"), "{}", r.text);
     assert!(!r.installed());
@@ -105,24 +109,8 @@ fn a_checksum_mismatch_is_refused() {
 
 #[test]
 fn a_tag_that_is_not_a_version_is_refused_before_downloading() {
-    let r = install("v1.0/../../x", Some("ABCDE12345"), "x", false);
+    let r = install("v1.0/../../x", "x", false);
     assert!(!r.ok, "{}", r.text);
     assert!(r.text.contains("not a version"), "{}", r.text);
     assert!(!r.downloaded());
-}
-
-#[test]
-fn a_first_install_with_no_team_and_no_terminal_is_refused_before_downloading() {
-    let r = install("v9.9.9", None, "x", false);
-    assert!(!r.ok, "{}", r.text);
-    assert!(r.text.contains("BGSNG_TEAM_ID"), "{}", r.text);
-    assert!(!r.downloaded(), "downloaded anyway");
-}
-
-#[test]
-fn a_team_id_that_is_not_plain_letters_and_digits_is_refused() {
-    let r = install("v9.9.9", Some(r#"X" or anchor trusted"#), "x", false);
-    assert!(!r.ok, "{}", r.text);
-    assert!(r.text.contains("BGSNG_TEAM_ID"), "{}", r.text);
-    assert!(!r.downloaded(), "downloaded anyway");
 }

@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use crate::keychain::{Keychain, MemoryStore, SecretStore};
+use crate::credentials::{FileStore, MemoryStore, SecretStore};
 use crate::safety::{Confirmer, FakeConfirmer, TerminalConfirmer};
 use crate::update::{Output, Runner, SystemRunner};
 
@@ -19,7 +19,7 @@ pub struct Ctx {
     pub confirmer: Box<dyn Confirmer>,
     /// The terminal's width when stdout is one; read once at startup.
     pub term_width: Option<usize>,
-    /// Runs gh, codesign and friends for self-update.
+    /// Runs gh and friends for self-update.
     pub runner: Box<dyn Runner>,
 }
 
@@ -39,13 +39,14 @@ impl Ctx {
             .get("BGSNG_CONFIG")
             .map(PathBuf::from)
             .unwrap_or_else(|| default_config_path(&env));
+        let store = FileStore::new(credentials_dir(&env));
         Ctx {
             env,
             config_path,
             out: Box::new(std::io::stdout()),
             err: Box::new(std::io::stderr()),
             stdin: Box::new(std::io::stdin()),
-            store: Box::new(Keychain),
+            store: Box::new(store),
             confirmer: Box::new(TerminalConfirmer),
             term_width: stdout_width(),
             runner: Box::new(SystemRunner),
@@ -98,8 +99,14 @@ fn stdout_width() -> Option<usize> {
 }
 
 fn default_config_path(env: &HashMap<String, String>) -> PathBuf {
+    credentials_dir(env).join("config.toml")
+}
+
+/// `~/.config/bgsng`, where the encrypted token and its key live. Not moved by
+/// BGSNG_CONFIG, which can point at a shared or temporary place.
+pub fn credentials_dir(env: &HashMap<String, String>) -> PathBuf {
     let home = env.get("HOME").cloned().unwrap_or_else(|| ".".into());
-    PathBuf::from(home).join(".config/bgsng/config.toml")
+    PathBuf::from(home).join(".config/bgsng")
 }
 
 /// A cloneable in-memory sink.
@@ -128,5 +135,26 @@ impl Captured {
     }
     pub fn stderr(&self) -> String {
         String::from_utf8_lossy(&self.err.0.lock().unwrap()).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_live_under_home_whatever_the_config_path() {
+        let env: HashMap<String, String> = [
+            ("HOME".to_string(), "/Users/me".to_string()),
+            (
+                "BGSNG_CONFIG".to_string(),
+                "/tmp/elsewhere.toml".to_string(),
+            ),
+        ]
+        .into();
+        assert_eq!(
+            credentials_dir(&env),
+            PathBuf::from("/Users/me/.config/bgsng")
+        );
     }
 }

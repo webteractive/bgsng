@@ -1,4 +1,4 @@
-//! Which token a request uses, and moving one into the Keychain.
+//! Which token a request uses, and storing one in the encrypted credentials file.
 
 use crate::client::{Client, PageOpts};
 use crate::ctx::Ctx;
@@ -13,7 +13,7 @@ pub const IMPORT_ENV: &str = "BUGSNAG_AUTH_TOKEN";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenSource {
     Env,
-    Keychain,
+    File,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,13 +26,13 @@ pub struct StatusReport {
     pub env_override: bool,
 }
 
-/// BGSNG_TOKEN, then the Keychain item. BUGSNAG_AUTH_TOKEN is never read here.
+/// BGSNG_TOKEN, then the credentials file. BUGSNAG_AUTH_TOKEN is never read here.
 pub fn resolve_token(ctx: &Ctx) -> Result<(Secret, TokenSource)> {
     if let Some(t) = ctx.env(TOKEN_ENV) {
         return Ok((Secret::new(t), TokenSource::Env));
     }
     match ctx.store.get()? {
-        Some(t) if !t.expose().is_empty() => Ok((t, TokenSource::Keychain)),
+        Some(t) if !t.expose().is_empty() => Ok((t, TokenSource::File)),
         _ => Err(Error::Auth(
             "no Bugsnag token: run `bgsng auth login` (or `bgsng auth login --from-env` to import BUGSNAG_AUTH_TOKEN)".into(),
         )),
@@ -58,7 +58,7 @@ pub fn validate(base_url: &str, token: &Secret) -> Result<()> {
         .map(|_| ())
 }
 
-/// Stores a validated token in the Keychain. With `from_env` the value comes from
+/// Stores a validated token in the credentials file. With `from_env` the value comes from
 /// BUGSNAG_AUTH_TOKEN in bgsng's own environment; otherwise from `prompt`.
 pub fn login(
     ctx: &mut Ctx,
@@ -132,10 +132,10 @@ mod tests {
     }
 
     #[test]
-    fn env_beats_keychain() {
+    fn env_beats_the_stored_token() {
         let (mut ctx, _) = Ctx::for_test();
-        ctx.store.set(&Secret::new("from-keychain")).unwrap();
-        assert_eq!(resolve_token(&ctx).unwrap().1, TokenSource::Keychain);
+        ctx.store.set(&Secret::new("from-file")).unwrap();
+        assert_eq!(resolve_token(&ctx).unwrap().1, TokenSource::File);
         ctx.env.insert(TOKEN_ENV.into(), "from-env".into());
         let (t, src) = resolve_token(&ctx).unwrap();
         assert_eq!((t.expose(), src), ("from-env", TokenSource::Env));
@@ -204,7 +204,7 @@ mod tests {
         assert_eq!(
             status(&ctx, &server.base_url()),
             StatusReport {
-                source: Some(TokenSource::Keychain),
+                source: Some(TokenSource::File),
                 valid: Some(true),
                 env_override: false
             }

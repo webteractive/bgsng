@@ -869,7 +869,7 @@ fn auth_status_and_login_from_env() {
     );
     let out = cap.stdout();
     assert!(
-        out.contains(r#""source":"keychain""#) || out.contains(r#""source": "keychain""#),
+        out.contains(r#""source":"file""#) || out.contains(r#""source": "file""#),
         "{out}"
     );
     assert!(!out.contains("imported") && !cap.stderr().contains("imported"));

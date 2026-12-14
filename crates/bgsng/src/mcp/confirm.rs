@@ -100,9 +100,9 @@ pub(crate) fn mcp_only_guard(
     let arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
     let path: Vec<&str> = tool.path.iter().map(String::as_str).collect();
     Ok(match path.as_slice() {
-        ["auth", "logout"] => guard("Remove the bgsng token from the Keychain".into()),
+        ["auth", "logout"] => guard("Remove the stored Bugsnag token".into()),
         ["auth", "login"] if matches!(ctx.store.get(), Ok(Some(_))) => {
-            guard("Replace the stored Bugsnag token in the Keychain".into())
+            guard("Replace the stored Bugsnag token".into())
         }
         ["self-update"] if !super::tools::flag_set(args, "check") => {
             guard("Replace the installed bgsng with the latest release".into())

@@ -497,7 +497,7 @@ fn logout_needs_confirmation() {
         elicitations(&msgs)[0]["params"]["message"]
             .as_str()
             .unwrap()
-            .contains("Keychain")
+            .contains("Remove the stored Bugsnag token")
     );
     assert!(result_text(&msgs, 1).1);
     assert_eq!(ctx.store.get().unwrap().unwrap().expose(), "kept");

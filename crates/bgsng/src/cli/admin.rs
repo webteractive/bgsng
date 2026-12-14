@@ -123,11 +123,11 @@ pub fn commands() -> Vec<Command> {
                     .help("Only operations whose id, command, path or summary contains TEXT"),
             ),
         Command::new("auth")
-            .about("Manage the Bugsnag token in the Keychain")
+            .about("Manage the stored Bugsnag token")
             .subcommand_required(true)
             .subcommand(
                 Command::new("login")
-                    .about("Validate a personal auth token and store it in the Keychain")
+                    .about("Validate a personal auth token and store it, encrypted, in ~/.config/bgsng/credentials")
                     .arg(
                         Arg::new("from-env")
                             .long("from-env")
@@ -135,7 +135,7 @@ pub fn commands() -> Vec<Command> {
                             .help("Import BUGSNAG_AUTH_TOKEN from this shell instead of prompting"),
                     ),
             )
-            .subcommand(Command::new("logout").about("Remove the token from the Keychain"))
+            .subcommand(Command::new("logout").about("Remove the stored token and its key"))
             .subcommand(
                 Command::new("status")
                     .about("Which token is in use and whether Bugsnag accepts it"),
@@ -155,7 +155,7 @@ pub fn commands() -> Vec<Command> {
 fn source_name(s: Option<TokenSource>) -> &'static str {
     match s {
         Some(TokenSource::Env) => "env",
-        Some(TokenSource::Keychain) => "keychain",
+        Some(TokenSource::File) => "file",
         None => "none",
     }
 }
@@ -274,13 +274,13 @@ pub fn auth_cmd(ctx: &mut Ctx, m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
             auth::login(ctx, &g.base_url, from_env, &prompt)?;
             emit(
                 ctx,
-                "Token validated and stored in the Keychain (service bgsng, account default).\n",
+                "Token validated and stored, encrypted, in ~/.config/bgsng/credentials.\n",
             )?;
             Ok(0)
         }
         Some(("logout", _)) => {
             auth::logout(ctx)?;
-            emit(ctx, "Removed the bgsng token from the Keychain.\n")?;
+            emit(ctx, "Removed the stored bgsng token and its key.\n")?;
             Ok(0)
         }
         Some(("status", _)) => {
@@ -292,13 +292,13 @@ pub fn auth_cmd(ctx: &mut Ctx, m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
                     "token  {}\nvalid  {}\n",
                     match r.source {
                         Some(TokenSource::Env) => "BGSNG_TOKEN (environment)",
-                        Some(TokenSource::Keychain) => "Keychain (bgsng/default)",
+                        Some(TokenSource::File) => "credentials file (~/.config/bgsng/credentials)",
                         None => "none: run `bgsng auth login`",
                     },
                     valid_text(&r)
                 );
                 if r.env_override {
-                    t.push_str("BGSNG_TOKEN is set and overrides the Keychain token.\n");
+                    t.push_str("BGSNG_TOKEN is set and overrides the stored token.\n");
                 }
                 t
             };
@@ -339,13 +339,13 @@ pub fn doctor(ctx: &mut Ctx, g: &GlobalOpts) -> Result<i32> {
             },
             match r.source {
                 Some(TokenSource::Env) => "BGSNG_TOKEN (environment)",
-                Some(TokenSource::Keychain) => "Keychain (bgsng/default)",
+                Some(TokenSource::File) => "credentials file (~/.config/bgsng/credentials)",
                 None => "none: run `bgsng auth login`",
             },
             valid_text(&r)
         );
         if r.env_override {
-            t.push_str("note     BGSNG_TOKEN is set and overrides the Keychain token.\n");
+            t.push_str("note     BGSNG_TOKEN is set and overrides the stored token.\n");
         }
         t.push_str(render::AGENT_HINT);
         t.push('\n');

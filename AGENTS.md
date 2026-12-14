@@ -17,3 +17,26 @@ This is the one instruction file for every agent. Claude Code (v2.1.281 or later
 - **Nothing personal ships.** Dev and release builds remap the builder's folders out of embedded source paths (`use_private_paths` in `scripts/signing.sh`), and on a release build `scripts/check-private.sh` must pass on the binary before it is signed. Never put a certificate name, Team ID, Apple ID, notary credential or signing file in the repo; `.gitignore` refuses the usual signing files.
 - **When releasing is wanted**, releases go through `scripts/release.sh <version>` (the signed, notarized arm64 binary and its checksum on a GitHub release; no archive). It makes no commits: commit and push the `Cargo.toml` version bump first, get a GO from `/prepare-for-release` and the release-review gate, run push-scan, then run it. Never tag or publish by hand. `install.sh` and `bgsng self-update` install published releases through `gh` and verify checksum, Developer ID signature, identifier and team, and that the binary reports the tag's version.
 - **Keep the README in step** with every change to commands, flags, exit codes, config keys or environment variables.
+
+<!-- hydra:rules:start -->
+## Rules
+
+Always-on rules are inlined below. The rest are lazy-loaded. **Before you enter plan mode, run a command, or create/edit a file, you MUST
+first:** find the index rows whose trigger, glob, or command covers what you are
+about to do and read those rule files, then run
+`grep -rin '<keyword>' .hydra/rules` to catch what the index alone misses. Do not act
+until you are following every matching rule.
+
+Project rules override global rules on conflict.
+
+### Always applies
+
+#### Dev Workflow
+
+##### Dev work stays on main
+Commit development work straight to main. Never create a feature branch or a git worktree unless the maintainer explicitly asks for one, even when a skill (superpowers worktrees, executing-plans, finishing-a-development-branch) says to. This changes where commits land, not whether to ask: committing and pushing still need his OK (the maintainer, 2026-12-14).
+
+### Rules index
+
+No rules recorded yet.
+<!-- hydra:rules:end -->

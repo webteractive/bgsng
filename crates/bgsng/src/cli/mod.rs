@@ -150,6 +150,7 @@ pub fn root() -> Command {
         .subcommand(Command::new("version").about("Print the version, commit and build date"))
         .subcommand(admin::config_command())
         .subcommands(admin::commands())
+        .subcommand(crate::mcp::command())
         .subcommands(shortcuts::commands());
     for group in generated::build_groups(Registry::load()) {
         let group = if shortcuts::COMBINED_GROUPS.contains(&group.get_name()) {
@@ -369,6 +370,7 @@ fn run_matched(ctx: &mut Ctx, matches: &ArgMatches, leaf: &ArgMatches) -> Result
     }
     let g = GlobalOpts::from_matches(ctx, leaf)?;
     match matches.subcommand() {
+        Some(("mcp", sub)) => crate::mcp::serve(ctx, sub, &g),
         Some(("api", sub)) => admin::api(ctx, sub, &g),
         Some(("ops", sub)) => admin::ops(ctx, sub, &g),
         Some(("auth", sub)) => admin::auth_cmd(ctx, sub, &g),

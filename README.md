@@ -142,4 +142,4 @@ What stays private: the signing certificate's private key and the notarization c
 
 ## Later
 
-A stdio MCP server built on the same library is planned as a second front end.
+A stdio MCP server (`bgsng mcp`) built on the same library is planned as a second front end. It will match the CLI feature for feature, with destructive calls confirmed by you through your MCP client.

@@ -76,7 +76,8 @@ fn percent_decoded(seg: &str) -> String {
 /// A raw `bgsng api` path with empty segments dropped, or an error when what would be
 /// sent could differ from what is matched against the spec: dot segments (`..`, or
 /// `%2e%2e`, which the URL parser resolves), encoded slashes or backslashes, and
-/// whitespace or control characters (which the parser drops).
+/// whitespace or control characters (which the parser drops), and `#` (which starts a
+/// fragment the parser cuts off).
 pub fn normalise_raw_path(raw: &str) -> Result<String> {
     let refuse = |why: &str| {
         Err(Error::Usage(format!(
@@ -89,6 +90,11 @@ pub fn normalise_raw_path(raw: &str) -> Result<String> {
         .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
     {
         return refuse("paths may not contain spaces, control characters or backslashes");
+    }
+    // The URL parser cuts everything from '#' off, so the path sent would be shorter
+    // than the one matched against the spec.
+    if raw.contains('#') {
+        return refuse("paths may not contain '#'");
     }
     let (path, query) = match raw.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -284,6 +290,8 @@ mod tests {
             "/projects\\p",
             "/projects/p/eve\nnts",
             "/projects/p/eve nts",
+            "/projects/p/event_data_deletions#/x",
+            "/projects/p/errors#",
         ] {
             assert!(normalise_raw_path(bad).is_err(), "{bad:?} was accepted");
         }

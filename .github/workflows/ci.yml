@@ -1,0 +1,41 @@
+name: CI
+
+# The gates AGENTS.md asks for before every commit. macOS on Apple Silicon, since
+# bgsng ships for nothing else and the install and privacy tests need it.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Read-only, and no secrets are used. Actions are pinned to commits, not tags, so
+# a moved tag cannot run new code with this job's token.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gates:
+    name: fmt, clippy, tests
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          # Otherwise the job token stays in .git/config for every later step.
+          persist-credentials: false
+
+      # rustup installs the toolchain and components rust-toolchain.toml pins.
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked

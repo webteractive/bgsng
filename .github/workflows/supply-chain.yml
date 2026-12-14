@@ -35,7 +35,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           # Otherwise the job token stays in .git/config for every later step,
-          # third-party actions included, and it can read this private repo.
+          # third-party actions included.
           persist-credentials: false
 
       - name: cargo deny
@@ -55,7 +55,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           # Otherwise the job token stays in .git/config for every later step,
-          # third-party actions included, and it can read this private repo.
+          # third-party actions included.
           persist-credentials: false
 
       - name: cargo deny

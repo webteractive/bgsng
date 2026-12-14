@@ -1,7 +1,6 @@
 /target
 /dist
-/.superpowers/
-# Signing and notarization material lives in the keychain, never in the repo.
+# Certificates, keys and other credentials never belong in the repo.
 *.p12
 *.p8
 *.pem

@@ -8,3 +8,5 @@ edition = "2024"
 rust-version = "1.92"
 publish = false
 license = "MIT"
+description = "Command-line client and stdio MCP server for the Bugsnag Data Access API"
+repository = "https://github.com/webteractive/bgsng"

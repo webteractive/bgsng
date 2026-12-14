@@ -1,32 +1,32 @@
 # bgsng
 
-A command-line client and stdio MCP server for the Bugsnag Data Access API. It signs in once with a personal auth token stored in the macOS Keychain, so it does not need the repeated browser sign-in the hosted Bugsnag MCP asks for.
+A command-line client and stdio MCP server for the Bugsnag Data Access API. It signs in once with a personal auth token kept in an encrypted file under `~/.config/bgsng`, so it does not need the repeated browser sign-in the hosted Bugsnag MCP asks for.
 
 The command tree is built at startup from Bugsnag's official OpenAPI spec, which is embedded in the binary. Every operation the API offers is a command, and the token's own permissions decide which calls succeed. A few shortcuts cover daily triage.
 
 ## Install
 
-bgsng is internal and has no published release yet, so each Mac builds it from a clone. It needs Rust (rustup picks up the pinned 1.92 from `rust-toolchain.toml`) and runs on macOS.
+bgsng runs on macOS on Apple Silicon.
+
+From a release, with the [gh CLI](https://cli.github.com) installed and logged in:
 
 ```sh
-git clone git@github.com:webteractive/bgsng.git ~/AI/bgsng
-cd ~/AI/bgsng
-scripts/build-dev.sh     # release build, signed with your Developer ID identity
-scripts/install-dev.sh   # copies it to ~/.local/bin and prints the version
-bgsng auth login         # the token lives in this Mac's Keychain, so sign in on each Mac
+curl -fsSL https://raw.githubusercontent.com/webteractive/bgsng/main/install.sh | bash
+bgsng self-update            # later: replace it with the newest release (--check only reports)
 ```
 
-To update, `git pull` and run the two scripts again.
+`install.sh` downloads the newest release into `~/.local/bin`. A release is the binary itself plus its SHA-256 checksum, so there is nothing to unpack. Releases are not code-signed or notarized. `install.sh` and `self-update` download through gh, which does not mark the file as quarantined, so macOS runs it; a copy downloaded in a browser is quarantined and macOS refuses to open it, so install with the script instead. Both check the checksum and that the binary reports the release's exact version (so an older build under a newer tag cannot roll you back), and replace nothing when a check fails. The checksum comes from the same release as the binary, so it proves the download is whole, not who built it. `self-update` will not replace a cargo build under `target/`.
 
-`build-dev.sh` signs with the single "Developer ID Application" identity in your keychain. If you have several, set `BGSNG_SIGN_IDENTITY=<sha1 hash>`. `--adhoc` builds unsigned when you have no certificate, but then the Keychain asks for access after every rebuild.
+From source, with Rust (rustup picks up the pinned 1.92 from `rust-toolchain.toml`):
 
-### Once releases exist
+```sh
+git clone https://github.com/webteractive/bgsng.git
+cd bgsng
+scripts/build-dev.sh     # release build into dist/bgsng
+scripts/install-dev.sh   # copies it to ~/.local/bin and prints the version
+```
 
-The release tooling is in place for when bgsng is published: `scripts/release.sh` (see Releasing), `./install.sh` to download the latest release into `~/.local/bin`, and `bgsng self-update [--check]` to replace an installed copy. Until a release is published they report that none was found. The repository is private, so both go through the [gh CLI](https://cli.github.com) logged in to an account that can see `webteractive/bgsng`.
-
-A release is the signed binary itself plus its checksum, so there is nothing to unpack. Both check the download's SHA-256 checksum, then require an intact Developer ID signature carrying bgsng's identifier (`dev.webteractive.bgsng`, so another tool from the same team cannot pass as bgsng) from the same team as the copy already installed, then run the verified binary's `--version` and require the release's exact version (so an older build under a newer tag cannot roll you back), and replace nothing when a check fails. `self-update` will not replace a cargo build under `target/`, nor a copy that is not Developer ID signed (there is no team to check against); reinstall those with `install.sh`.
-
-On a first install nothing on your Mac says who publishes bgsng yet. Set `BGSNG_TEAM_ID=<Apple team ID>` (ask whoever publishes the releases, and get it from them directly, not from the release page) to pin it, or run `install.sh` in a terminal: it then shows the certificate the download is signed with and installs only if you answer `y`. Without either, it refuses. Later installs and `self-update` pin the team of the copy already installed.
+To update a source install, `git pull` and run the two scripts again. `cargo install --git https://github.com/webteractive/bgsng bgsng` works too, but its binary does not remap your home folder out of the paths Rust embeds.
 
 ## Sign in
 
@@ -36,10 +36,10 @@ Create a personal auth token in Bugsnag (Settings → My account → Personal au
 bgsng auth login              # paste the token at a hidden prompt
 bgsng auth login --from-env   # or import BUGSNAG_AUTH_TOKEN from this shell
 bgsng auth status             # where the token comes from and whether Bugsnag accepts it
-bgsng auth logout             # remove it from the Keychain
+bgsng auth logout             # remove the stored token and its key
 ```
 
-The token lives in the login Keychain under service `bgsng`, account `default`, and nowhere else. `BGSNG_TOKEN` in the environment overrides it for one run (CI, or a different account). bgsng never prints the token: dry runs and errors show `token ***`.
+The token is stored in `~/.config/bgsng/credentials`, encrypted with XChaCha20-Poly1305 under a random key in `~/.config/bgsng/key`. Both files are readable only by you (0600, in a 0700 folder), and bgsng refuses to read either if other users can. The key sits beside the file it unlocks, so this keeps the token out of anything that sees the credentials file alone, such as a `cat`, a grep or a copy of that one file. It does not protect the token from a program running as you that reads both files. Sign in on each Mac. `BGSNG_TOKEN` in the environment overrides the stored token for one run (CI, or a different account). bgsng never prints the token: dry runs and errors show `token ***`.
 
 ## Shortcuts
 
@@ -87,7 +87,7 @@ bgsng api PATCH /projects/ID/errors/ID --body '{"operation":"fix"}'
 
 ## Safety
 
-Destructive calls ask for confirmation at a terminal and need `--yes` otherwise. These are every `DELETE`, every `PUT` (it replaces the whole resource, such as a project's assignment rules or a SCIM user), a fixed list of operations such as data deletion requests and SCIM patches that can remove members, and error updates whose operation is `delete` or `discard`, whether that operation is in the body or the query string. Without a terminal and without `--yes`, bgsng exits 5 and sends nothing. `bgsng api` normalises its path (dropping empty segments; refusing `.` and `..` segments, encoded ones such as `%2e%2e` too, encoded slashes or backslashes, and spaces or control characters) and matches it against the spec, so a raw call is checked the same way; a raw call no template matches is still treated as destructive when it is a `DELETE` or `PUT` or its body asks to delete or discard. Path values such as `--error-id` may not be `.` or `..`.
+Destructive calls ask for confirmation at a terminal and need `--yes` otherwise. These are every `DELETE`, every `PUT` (it replaces the whole resource, such as a project's assignment rules or a SCIM user), a fixed list of operations such as data deletion requests and SCIM patches that can remove members, and error updates whose operation is `delete` or `discard`, whether that operation is in the body or the query string. Without a terminal and without `--yes`, bgsng exits 5 and sends nothing. `bgsng api` normalises its path (dropping empty segments; refusing `.` and `..` segments, encoded ones such as `%2e%2e` too, encoded slashes or backslashes, `#`, and spaces or control characters) and matches it against the spec, so a raw call is checked the same way; a raw call no template matches is still treated as destructive when it is a `DELETE` or `PUT` or its body asks to delete or discard. Path values such as `--error-id` may not be `.` or `..`.
 
 Text from the API is shown with control and bidirectional characters escaped, so an error message cannot rewrite your terminal. bgsng never follows a redirect (it would replay the call, token included, somewhere nobody asked for); a 3xx is reported as an error. It stops reading a response past 64 MiB, and a `--body` from a file or stdin past 10 MiB; `--body @path` reads only regular files.
 
@@ -101,14 +101,14 @@ bgsng config get [KEY]
 bgsng config unset KEY
 ```
 
-The file is `~/.config/bgsng/config.toml`, or the path in `BGSNG_CONFIG`. It holds no secrets and rejects unknown keys. Because the token is sent to the base URL, every base URL (flag, `BGSNG_BASE_URL` or config) must be https; plain http is accepted only for localhost and loopback addresses. A base URL with a user name or password (`https://a@b`), spaces or control characters is refused, since it can read as one host and send to another. Precedence, highest first: flag, environment (`BGSNG_PROJECT`, `BGSNG_ORG`, `BGSNG_BASE_URL`), config file.
+The file is `~/.config/bgsng/config.toml`, or the path in `BGSNG_CONFIG`. It holds no secrets (the token is in `~/.config/bgsng/credentials` whatever `BGSNG_CONFIG` says) and rejects unknown keys. Because the token is sent to the base URL, every base URL (flag, `BGSNG_BASE_URL` or config) must be https; plain http is accepted only for localhost and loopback addresses. A base URL with a user name or password (`https://a@b`), spaces or control characters is refused, since it can read as one host and send to another. Precedence, highest first: flag, environment (`BGSNG_PROJECT`, `BGSNG_ORG`, `BGSNG_BASE_URL`), config file.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | OK |
-| 1 | API error (4xx/5xx other than 401 and 429), `config get` of an unset key, or `self-update` refused a download (checksum, signature or team) |
+| 1 | API error (4xx/5xx other than 401 and 429), `config get` of an unset key, or `self-update` refused a download (checksum or version) |
 | 2 | Usage: bad flag, missing value, unknown or ambiguous name |
 | 3 | No token, or Bugsnag rejected it (401); also `auth status` and `doctor` when the token is missing or rejected |
 | 4 | Still rate-limited after the retries |
@@ -151,16 +151,24 @@ scripts/update-spec.sh   # re-downloads spec/data-access-api.json and prints the
 cargo test --workspace   # tests pin the shortcut operations and the command names
 ```
 
+`spec/data-access-api.json` is SmartBear's Bugsnag Data Access API description, as published on SwaggerHub. It belongs to SmartBear and is included, pretty-printed but otherwise unchanged, so the binary can build its commands offline; see `spec/README.md`.
+
 ## Releasing
 
 1. Bump `version` in `Cargo.toml`, run `cargo update -p bgsng --offline`, then commit and push it like any change.
-2. Run `/prepare-for-release` and continue only on its GO.
+2. Review everything since the last release tag for security issues, and continue only once nothing is open.
 3. Run:
 
 ```sh
 scripts/release.sh 0.2.0
 ```
 
-`release.sh` makes no commits. Before changing anything it checks the version is plain `x.y.z` and matches `Cargo.toml`, that HEAD is a clean, pushed `main`, the tag is unused, the signing identity resolves, the `notary` notarytool keychain profile works and the `gh` account can see the repository. Then it runs fmt, clippy, the tests and `cargo deny`, builds an arm64 binary with the builder's folders remapped out of its embedded source paths, refuses it if `scripts/check-private.sh` still finds the builder's home path, username, git email or hostname in it, signs it with hardened runtime, notarizes it (uploaded inside a throwaway zip, since notarytool takes no bare binaries), confirms Apple's notarization record covers that exact binary, writes the checksum, and only then tags HEAD, pushes the tag, creates the GitHub release and installs the published build with `install.sh`. `BGSNG_NOTARY_PROFILE` picks a different notary profile.
+`release.sh` makes no commits. Before changing anything it checks the version is plain `x.y.z` and matches `Cargo.toml`, that HEAD is a clean, pushed `main`, the tag is unused and the `gh` account can see the repository. Then it runs fmt, clippy, the tests and `cargo deny`, builds an arm64 binary with the builder's folders remapped out of its embedded source paths, refuses it if `scripts/check-private.sh` still finds the builder's home path, username, git email or hostname in it, writes the checksum, and only then tags HEAD, pushes the tag, creates the GitHub release and installs the published build with `install.sh`. `git tag` makes a plain tag, which records no tagger.
 
-What stays private: the signing certificate's private key and the notarization credentials live in the keychain (the `notary` profile) and are never read by these scripts, printed or committed; the certificate is chosen by hash, so no script names anyone. What a release does show is what every signed Mac binary shows: the certificate's holder name and Team ID inside the code signature. `git tag` makes a plain tag, which records no tagger.
+## Security
+
+Report a vulnerability privately through the repository's Security tab (Report a vulnerability), not in a public issue. See `SECURITY.md`.
+
+## License
+
+MIT; see `LICENSE`. The bundled API spec is SmartBear's (see Updating the spec).

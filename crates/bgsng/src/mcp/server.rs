@@ -15,9 +15,10 @@ use serde_json::{Map, Value, json};
 use crate::cli;
 use crate::ctx::{Ctx, SharedBuf};
 use crate::error::{Error, Result};
-use crate::safety::Confirmer;
+use crate::safety::{self, Confirmer};
 use crate::version;
 
+use super::confirm::{AllowConfirmer, ElicitConfirmer, NoConfirmer, mcp_only_guard};
 use super::tools::{self, Tool};
 
 /// Newest first; the first is offered when the client asks for one we lack.
@@ -35,6 +36,7 @@ pub(crate) struct Channel {
     writer: Box<dyn Write>,
     /// Requests that arrived while a server request was waiting for its answer.
     queue: VecDeque<Value>,
+    next_id: u64,
 }
 
 fn error_msg(id: Value, code: i64, message: &str) -> Value {
@@ -47,6 +49,7 @@ impl Channel {
             reader,
             writer,
             queue: VecDeque::new(),
+            next_id: 0,
         }
     }
 
@@ -95,6 +98,28 @@ impl Channel {
     pub(crate) fn recv(&mut self) -> Option<Value> {
         self.queue.pop_front().or_else(|| self.read())
     }
+
+    /// Sends a request to the client and waits for its response. Pings are answered
+    /// meanwhile, other requests are queued for later and notifications are dropped.
+    /// None when stdin ends first.
+    pub(crate) fn request(&mut self, method: &str, params: Value) -> Option<Value> {
+        self.next_id += 1;
+        let id = format!("bgsng-{}", self.next_id);
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .ok()?;
+        loop {
+            let msg = self.read()?;
+            match (msg.get("method").and_then(Value::as_str), msg.get("id")) {
+                (None, Some(got)) if *got == json!(id) => return Some(msg),
+                (Some("ping"), Some(ping_id)) => {
+                    let reply = json!({"jsonrpc": "2.0", "id": ping_id, "result": {}});
+                    let _ = self.send(&reply);
+                }
+                (Some(_), Some(_)) => self.queue.push_back(msg),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// What the client said about itself in `initialize`.
@@ -103,22 +128,11 @@ pub(crate) struct ClientInfo {
     pub elicitation: bool,
 }
 
-/// A confirmer for clients that cannot be asked.
-struct NoConfirmer;
-
-impl Confirmer for NoConfirmer {
-    fn available(&self) -> bool {
-        false
-    }
-    fn confirm(&self, _: &str) -> Result<bool> {
-        Ok(false)
-    }
-}
-
 pub(crate) struct Server {
     chan: Rc<RefCell<Channel>>,
     tools: Vec<Tool>,
     client: ClientInfo,
+    allow_destructive: bool,
 }
 
 fn text_item(text: &str) -> Value {
@@ -126,11 +140,12 @@ fn text_item(text: &str) -> Value {
 }
 
 impl Server {
-    pub(crate) fn new(chan: Rc<RefCell<Channel>>) -> Server {
+    pub(crate) fn new(chan: Rc<RefCell<Channel>>, allow_destructive: bool) -> Server {
         Server {
             chan,
             tools: tools::catalogue(),
             client: ClientInfo::default(),
+            allow_destructive,
         }
     }
 
@@ -216,17 +231,31 @@ impl Server {
             Ok(argv) => argv,
             Err(e) => return Ok(json!({"content": [text_item(e.message())], "isError": true})),
         };
-        let confirmer: Box<dyn Confirmer> = Box::new(NoConfirmer);
-        let (code, out, err) = run_captured(ctx, argv, confirmer);
+        let confirmer: Box<dyn Confirmer> = if self.allow_destructive {
+            Box::new(AllowConfirmer)
+        } else if self.client.elicitation {
+            Box::new(ElicitConfirmer(self.chan.clone()))
+        } else {
+            Box::new(NoConfirmer)
+        };
+        let ask = mcp_only_guard(&tool, &args, ctx);
+        let (code, mut out, err) = run_captured(ctx, argv, confirmer, ask.as_deref());
+        if code == 0 && tool.path == ["self-update"] && args.get("check") != Some(&json!(true)) {
+            out.push_str(
+                "The running MCP server keeps the old version until your client restarts it.\n",
+            );
+        }
         Ok(tool_result(code, &out, &err))
     }
 }
 
-/// Runs one CLI invocation with its output captured and no stdin or terminal.
+/// Runs one CLI invocation with its output captured and no stdin or terminal. When
+/// `ask` is set, that is confirmed first, the way the CLI confirms a destructive call.
 fn run_captured(
     ctx: &mut Ctx,
     argv: Vec<String>,
     confirmer: Box<dyn Confirmer>,
+    ask: Option<&str>,
 ) -> (i32, String, String) {
     let out = SharedBuf::default();
     let err = SharedBuf::default();
@@ -235,7 +264,13 @@ fn run_captured(
     let saved_in = std::mem::replace(&mut ctx.stdin, Box::new(std::io::empty()));
     let saved_conf = std::mem::replace(&mut ctx.confirmer, confirmer);
     let saved_width = ctx.term_width.take();
-    let code = cli::dispatch(argv, ctx);
+    let code = match ask.map(|what| safety::guard(ctx, what, false)) {
+        Some(Err(e)) => {
+            let _ = writeln!(ctx.err, "{}", e.to_json());
+            e.exit_code()
+        }
+        _ => cli::dispatch(argv, ctx),
+    };
     ctx.out = saved_out;
     ctx.err = saved_err;
     ctx.stdin = saved_in;

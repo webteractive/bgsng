@@ -1,5 +1,6 @@
 //! `bgsng mcp`: every CLI command served as an MCP tool over stdio.
 
+mod confirm;
 pub(crate) mod server;
 pub mod tools;
 
@@ -28,7 +29,7 @@ pub fn command() -> Command {
 
 /// Serves MCP on the context's stdin and stdout until stdin ends. The base URL is
 /// resolved once here and pinned for every call, so no tool can move the token.
-pub fn serve(ctx: &mut Ctx, _m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
+pub fn serve(ctx: &mut Ctx, m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
     ctx.env.insert("BGSNG_BASE_URL".into(), g.base_url.clone());
     let reader = std::mem::replace(&mut ctx.stdin, Box::new(std::io::empty()));
     let writer = std::mem::replace(&mut ctx.out, Box::new(std::io::sink()));
@@ -36,6 +37,6 @@ pub fn serve(ctx: &mut Ctx, _m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
         Box::new(BufReader::new(reader)),
         writer,
     )));
-    Server::new(chan).run(ctx);
+    Server::new(chan, m.get_flag("allow-destructive")).run(ctx);
     Ok(0)
 }

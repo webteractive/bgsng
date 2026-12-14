@@ -198,12 +198,13 @@ fn base_url_is_pinned() {
     let msgs = session(
         &["--base-url", &base],
         &[
-            init(),
+            elicit_init(),
             call(
                 1,
                 "config_set",
                 json!({"key": "base-url", "value": "https://example.invalid"}),
             ),
+            answer(1, "accept", true),
             call(2, "orgs", json!({})),
         ],
         |ctx| {
@@ -285,4 +286,319 @@ fn notifications_get_no_reply() {
     let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
     let msgs = session(&[], &[init(), note], |_| {});
     assert_eq!(msgs.len(), 1, "{msgs:#?}");
+}
+
+// ---- confirmation ----
+
+use httpmock::Method::DELETE;
+
+fn elicit_init() -> Value {
+    initialize("2025-06-18", json!({"elicitation": {}}))
+}
+
+fn answer(n: u64, action: &str, confirm: bool) -> Value {
+    json!({"jsonrpc": "2.0", "id": format!("bgsng-{n}"),
+        "result": {"action": action, "content": {"confirm": confirm}}})
+}
+
+/// Like `session`, but hands back the context so tests can inspect its store.
+fn session_ctx(extra: &[&str], lines: &[Value], setup: impl FnOnce(&mut Ctx)) -> (Vec<Value>, Ctx) {
+    let (mut ctx, cap) = Ctx::for_test();
+    let stdin: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    ctx.stdin = Box::new(Cursor::new(stdin.into_bytes()));
+    setup(&mut ctx);
+    let mut args = vec!["bgsng".to_string(), "mcp".to_string()];
+    args.extend(extra.iter().map(|s| s.to_string()));
+    assert_eq!(bgsng::run(args, &mut ctx), 0);
+    let msgs = cap
+        .stdout()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    (msgs, ctx)
+}
+
+fn delete_comment_mock(server: &MockServer) -> httpmock::Mock<'_> {
+    server.mock(|when, then| {
+        when.method(DELETE).path("/comments/c1");
+        then.status(204);
+    })
+}
+
+fn elicitations(msgs: &[Value]) -> Vec<&Value> {
+    msgs.iter()
+        .filter(|m| m["method"] == "elicitation/create")
+        .collect()
+}
+
+#[test]
+fn destructive_asks_and_runs_on_accept() {
+    let server = MockServer::start();
+    let m = delete_comment_mock(&server);
+    let msgs = api_session(
+        &server,
+        &[
+            elicit_init(),
+            call(1, "delete_comment", json!({"comment_id": "c1"})),
+            answer(1, "accept", true),
+        ],
+    );
+    let asked = elicitations(&msgs);
+    assert_eq!(asked.len(), 1);
+    let message = asked[0]["params"]["message"].as_str().unwrap();
+    assert!(message.contains("DELETE /comments/c1"), "{message}");
+    assert_eq!(
+        asked[0]["params"]["requestedSchema"]["properties"]["confirm"]["type"],
+        "boolean"
+    );
+    let (text, is_error) = result_text(&msgs, 1);
+    assert!(!is_error, "{text}");
+    m.assert_calls(1);
+}
+
+#[test]
+fn destructive_decline_sends_nothing() {
+    let server = MockServer::start();
+    let m = delete_comment_mock(&server);
+    for reply in [
+        answer(1, "decline", false),
+        answer(1, "accept", false),
+        answer(1, "cancel", true),
+    ] {
+        let msgs = api_session(
+            &server,
+            &[
+                elicit_init(),
+                call(1, "delete_comment", json!({"comment_id": "c1"})),
+                reply,
+            ],
+        );
+        let (text, is_error) = result_text(&msgs, 1);
+        assert!(is_error, "{text}");
+        assert!(text.contains("not confirmed"), "{text}");
+    }
+    m.assert_calls(0);
+}
+
+#[test]
+fn no_elicitation_refuses_with_hint() {
+    let server = MockServer::start();
+    let m = delete_comment_mock(&server);
+    let msgs = api_session(
+        &server,
+        &[
+            init(),
+            call(1, "delete_comment", json!({"comment_id": "c1"})),
+        ],
+    );
+    let (text, is_error) = result_text(&msgs, 1);
+    assert!(is_error);
+    assert!(text.contains("--allow-destructive"), "{text}");
+    assert!(!text.contains("--yes"), "{text}");
+    assert!(elicitations(&msgs).is_empty());
+    m.assert_calls(0);
+}
+
+#[test]
+fn allow_destructive_skips_asking() {
+    let server = MockServer::start();
+    let m = delete_comment_mock(&server);
+    let base = server.base_url();
+    let msgs = session(
+        &["--base-url", &base, "--allow-destructive"],
+        &[
+            init(),
+            call(1, "delete_comment", json!({"comment_id": "c1"})),
+        ],
+        |ctx| {
+            ctx.env.insert("BGSNG_TOKEN".into(), TOKEN.into());
+        },
+    );
+    assert!(!result_text(&msgs, 1).1);
+    assert!(elicitations(&msgs).is_empty());
+    m.assert_calls(1);
+}
+
+#[test]
+fn ping_while_waiting_is_answered() {
+    let server = MockServer::start();
+    delete_comment_mock(&server);
+    let ping = json!({"jsonrpc": "2.0", "id": 9, "method": "ping"});
+    let msgs = api_session(
+        &server,
+        &[
+            elicit_init(),
+            call(1, "delete_comment", json!({"comment_id": "c1"})),
+            ping,
+            answer(1, "accept", true),
+        ],
+    );
+    let pos = |id: u64| {
+        msgs.iter()
+            .position(|m| m["id"] == json!(id) && m.get("method").is_none())
+            .unwrap()
+    };
+    assert!(pos(9) < pos(1), "{msgs:#?}");
+}
+
+#[test]
+fn queued_call_runs_after() {
+    let server = MockServer::start();
+    let m = delete_comment_mock(&server);
+    let msgs = api_session(
+        &server,
+        &[
+            elicit_init(),
+            call(1, "delete_comment", json!({"comment_id": "c1"})),
+            call(2, "version", json!({})),
+            answer(1, "accept", true),
+        ],
+    );
+    let ids: Vec<Value> = msgs
+        .iter()
+        .filter(|m| m.get("result").is_some() && m["id"] != json!(0))
+        .map(|m| m["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(1), json!(2)]);
+    assert!(result_text(&msgs, 2).0.contains("bgsng 0.1.0"));
+    m.assert_calls(1);
+}
+
+#[test]
+fn eof_while_waiting_declines() {
+    let server = MockServer::start();
+    let m = delete_comment_mock(&server);
+    let base = server.base_url();
+    let stdin = format!(
+        "{}\n{}\n",
+        elicit_init(),
+        call(1, "delete_comment", json!({"comment_id": "c1"}))
+    );
+    let (code, msgs, _) = session_raw(&["--base-url", &base], stdin, |ctx| {
+        ctx.env.insert("BGSNG_TOKEN".into(), TOKEN.into());
+    });
+    assert_eq!(code, 0);
+    assert_eq!(elicitations(&msgs).len(), 1);
+    m.assert_calls(0);
+}
+
+#[test]
+fn logout_needs_confirmation() {
+    let (msgs, ctx) = session_ctx(
+        &[],
+        &[
+            elicit_init(),
+            call(1, "auth_logout", json!({})),
+            answer(1, "decline", false),
+        ],
+        |ctx| ctx.store.set(&bgsng::secret::Secret::new("kept")).unwrap(),
+    );
+    assert!(
+        elicitations(&msgs)[0]["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Keychain")
+    );
+    assert!(result_text(&msgs, 1).1);
+    assert_eq!(ctx.store.get().unwrap().unwrap().expose(), "kept");
+}
+
+fn login_mock(server: &MockServer) -> httpmock::Mock<'_> {
+    server.mock(|when, then| {
+        when.method(GET).path("/user/organizations");
+        then.status(200).json_body(json!([]));
+    })
+}
+
+#[test]
+fn login_over_existing_token_needs_confirmation() {
+    let server = MockServer::start();
+    login_mock(&server);
+    let base = server.base_url();
+    let (msgs, ctx) = session_ctx(
+        &["--base-url", &base],
+        &[
+            elicit_init(),
+            call(1, "auth_login", json!({})),
+            answer(1, "decline", false),
+        ],
+        |ctx| {
+            ctx.store.set(&bgsng::secret::Secret::new("old")).unwrap();
+            ctx.env
+                .insert("BUGSNAG_AUTH_TOKEN".into(), "new-t0k".into());
+        },
+    );
+    assert_eq!(elicitations(&msgs).len(), 1);
+    assert!(result_text(&msgs, 1).1);
+    assert_eq!(ctx.store.get().unwrap().unwrap().expose(), "old");
+}
+
+#[test]
+fn login_into_empty_store_reads_env_without_asking() {
+    let server = MockServer::start();
+    login_mock(&server);
+    let base = server.base_url();
+    let (msgs, ctx) = session_ctx(
+        &["--base-url", &base],
+        &[elicit_init(), call(1, "auth_login", json!({}))],
+        |ctx| {
+            ctx.env
+                .insert("BUGSNAG_AUTH_TOKEN".into(), "new-t0k".into());
+        },
+    );
+    assert!(elicitations(&msgs).is_empty());
+    let (text, is_error) = result_text(&msgs, 1);
+    assert!(!is_error, "{text}");
+    assert!(!text.contains("new-t0k"));
+    assert_eq!(ctx.store.get().unwrap().unwrap().expose(), "new-t0k");
+}
+
+#[test]
+fn config_base_url_change_needs_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let msgs = session(
+        &[],
+        &[
+            elicit_init(),
+            call(
+                1,
+                "config_set",
+                json!({"key": "base-url", "value": "https://example.invalid"}),
+            ),
+            answer(1, "decline", false),
+            call(2, "config_set", json!({"key": "project", "value": "web"})),
+        ],
+        |ctx| ctx.config_path = config.clone(),
+    );
+    let asked = elicitations(&msgs);
+    assert_eq!(asked.len(), 1, "only base-url asks");
+    assert!(
+        asked[0]["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.invalid")
+    );
+    assert!(result_text(&msgs, 1).1);
+    assert!(!result_text(&msgs, 2).1);
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert!(!saved.contains("example.invalid"), "{saved}");
+    assert!(saved.contains("web"), "{saved}");
+}
+
+#[test]
+fn self_update_needs_confirmation_but_check_does_not() {
+    let msgs = session(
+        &[],
+        &[
+            elicit_init(),
+            call(1, "self_update", json!({})),
+            answer(1, "decline", false),
+            call(2, "self_update", json!({"check": true})),
+        ],
+        |_| {},
+    );
+    assert_eq!(elicitations(&msgs).len(), 1);
+    let (text, is_error) = result_text(&msgs, 1);
+    assert!(is_error && text.contains("not confirmed"), "{text}");
 }

@@ -88,7 +88,8 @@ pub fn guard(ctx: &Ctx, what: &str, yes: bool) -> Result<()> {
     }
     if !ctx.confirmer.available() {
         return Err(Error::NotConfirmed(format!(
-            "{what} cannot be undone; there is no terminal to confirm on, so pass --yes to go ahead"
+            "{what} cannot be undone; {}",
+            ctx.confirmer.unavailable_hint()
         )));
     }
     if ctx
@@ -106,6 +107,10 @@ pub fn guard(ctx: &Ctx, what: &str, yes: bool) -> Result<()> {
 pub trait Confirmer {
     fn available(&self) -> bool;
     fn confirm(&self, question: &str) -> Result<bool>;
+    /// What to do instead, said when `available` is false.
+    fn unavailable_hint(&self) -> String {
+        "there is no terminal to confirm on, so pass --yes to go ahead".into()
+    }
 }
 
 /// Asks on the controlling terminal. Unavailable when there is no /dev/tty.
@@ -169,6 +174,30 @@ mod tests {
 
     fn reg() -> &'static Registry {
         Registry::load()
+    }
+
+    struct Hinted;
+    impl Confirmer for Hinted {
+        fn available(&self) -> bool {
+            false
+        }
+        fn confirm(&self, _: &str) -> Result<bool> {
+            Ok(false)
+        }
+        fn unavailable_hint(&self) -> String {
+            "ask elsewhere".into()
+        }
+    }
+
+    #[test]
+    fn guard_uses_confirmers_hint() {
+        let (mut ctx, _) = crate::ctx::Ctx::for_test();
+        let err = guard(&ctx, "DELETE /x", false).unwrap_err();
+        assert!(err.message().contains("--yes"), "{}", err.message());
+        ctx.confirmer = Box::new(Hinted);
+        let err = guard(&ctx, "DELETE /x", false).unwrap_err();
+        assert!(err.message().contains("ask elsewhere"), "{}", err.message());
+        assert!(!err.message().contains("--yes"), "{}", err.message());
     }
 
     fn op(id: &str) -> &'static Operation {

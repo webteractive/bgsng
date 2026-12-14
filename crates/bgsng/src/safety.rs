@@ -48,6 +48,70 @@ pub fn query_destroys(url: &str) -> bool {
     })
 }
 
+/// `%XX` escapes decoded, for checking what a segment means to the server.
+fn percent_decoded(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (
+            bytes[i],
+            bytes.get(i + 1).copied().and_then(hex),
+            bytes.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A raw `bgsng api` path with empty segments dropped, or an error when what would be
+/// sent could differ from what is matched against the spec: dot segments (`..`, or
+/// `%2e%2e`, which the URL parser resolves), encoded slashes or backslashes, and
+/// whitespace or control characters (which the parser drops).
+pub fn normalise_raw_path(raw: &str) -> Result<String> {
+    let refuse = |why: &str| {
+        Err(Error::Usage(format!(
+            "{:?}: {why}",
+            crate::render::sanitize(raw)
+        )))
+    };
+    if raw
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return refuse("paths may not contain spaces, control characters or backslashes");
+    }
+    let (path, query) = match raw.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw, None),
+    };
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in &segments {
+        let decoded = percent_decoded(seg);
+        if decoded == "." || decoded == ".." {
+            return refuse("paths may not contain . or .. segments, encoded or not");
+        }
+        if decoded.contains('/') || decoded.contains('\\') {
+            return refuse("paths may not contain encoded slashes or backslashes");
+        }
+    }
+    let mut out = format!("/{}", segments.join("/"));
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    Ok(out)
+}
+
 pub fn method_destroys(method: Method) -> bool {
     matches!(method, Method::Delete | Method::Put)
 }
@@ -196,6 +260,32 @@ mod tests {
         }
         fn unavailable_hint(&self) -> String {
             "ask elsewhere".into()
+        }
+    }
+
+    #[test]
+    fn raw_paths_are_normalised_or_refused() {
+        assert_eq!(
+            normalise_raw_path("//projects/p//errors/").unwrap(),
+            "/projects/p/errors"
+        );
+        assert_eq!(
+            normalise_raw_path("/user/organizations?x=1").unwrap(),
+            "/user/organizations?x=1"
+        );
+        for bad in [
+            "/projects/p/x/../events",
+            "/projects/p/./events",
+            "/projects/p/x/%2e%2e/event_data_deletions",
+            "/projects/p/x/%2E%2e/y",
+            "/projects/p/%2e/y",
+            "/projects/p%2fevents",
+            "/projects/p%5Cevents",
+            "/projects\\p",
+            "/projects/p/eve\nnts",
+            "/projects/p/eve nts",
+        ] {
+            assert!(normalise_raw_path(bad).is_err(), "{bad:?} was accepted");
         }
     }
 

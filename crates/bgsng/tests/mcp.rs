@@ -761,7 +761,7 @@ fn elicitation_message_escapes_control_characters() {
             call(
                 1,
                 "api",
-                json!({"method": "DELETE", "path": "/comments/c1\u{202e}\nfake"}),
+                json!({"method": "DELETE", "path": "/comments/c1\u{202e}fake"}),
             ),
             answer(1, "decline", false),
         ],
@@ -795,4 +795,24 @@ fn cancel_during_confirmation_declines_and_serving_continues() {
     );
     m.assert_calls(0);
     assert!(result_text(&msgs, 2).0.contains("bgsng 0.1.0"));
+}
+
+#[test]
+fn encoded_dot_segments_cannot_disguise_a_raw_path() {
+    let server = MockServer::start();
+    let m = server.mock(|when, then| {
+        when.method(POST);
+        then.status(201).json_body(json!({}));
+    });
+    let path = format!("/projects/{PROJECT}/releases/%2e%2e/event_data_deletions");
+    let msgs = api_session(
+        &server,
+        &[
+            init(),
+            call(1, "api", json!({"method": "POST", "path": path})),
+        ],
+    );
+    let (text, is_error) = result_text(&msgs, 1);
+    assert!(is_error, "{text}");
+    m.assert_calls(0);
 }

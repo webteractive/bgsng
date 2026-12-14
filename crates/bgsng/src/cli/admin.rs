@@ -194,15 +194,9 @@ pub fn api(ctx: &mut Ctx, m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
         ))
     })?;
     let path = m.get_one::<String>("path").expect("required");
-    // Normalise before matching against the spec, so "//" or "x/../" cannot slip a
-    // destructive call past the template match. Dot segments are refused outright.
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.iter().any(|s| *s == "." || *s == "..") {
-        return Err(Error::Usage(format!(
-            "{path:?}: paths may not contain . or .. segments"
-        )));
-    }
-    let path = format!("/{}", segments.join("/"));
+    // Normalise before matching against the spec, so "//", "x/../" or "x/%2e%2e/" cannot
+    // slip a destructive call past the template match.
+    let path = safety::normalise_raw_path(path)?;
     let mut query = Vec::new();
     for kv in m.get_many::<String>("query").into_iter().flatten() {
         let (k, v) = kv

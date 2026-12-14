@@ -128,8 +128,10 @@ pub(crate) fn mcp_only_guard(
         // A dry run sends nothing, so there is nothing to confirm (as in the CLI).
         ["api"] if !super::tools::flag_set(args, "dry_run") => {
             let raw = arg("path");
-            let normalised: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
-            let normalised = format!("/{}", normalised.join("/"));
+            // The same normalisation `bgsng api` applies; a path it refuses fails there.
+            let Ok(normalised) = safety::normalise_raw_path(raw) else {
+                return Ok(None);
+            };
             match Method::parse(arg("method")) {
                 // DELETE and PUT are confirmed by the CLI's own check already.
                 Some(m @ (Method::Post | Method::Patch))

@@ -1,6 +1,6 @@
 # bgsng
 
-A command-line client for the Bugsnag Data Access API. It signs in once with a personal auth token stored in the macOS Keychain, so it does not need the repeated browser sign-in the hosted Bugsnag MCP asks for.
+A command-line client and stdio MCP server for the Bugsnag Data Access API. It signs in once with a personal auth token stored in the macOS Keychain, so it does not need the repeated browser sign-in the hosted Bugsnag MCP asks for.
 
 The command tree is built at startup from Bugsnag's official OpenAPI spec, which is embedded in the binary. Every operation the API offers is a command, and the token's own permissions decide which calls succeed. A few shortcuts cover daily triage.
 
@@ -119,6 +119,31 @@ The file is `~/.config/bgsng/config.toml`, or the path in `BGSNG_CONFIG`. It hol
 
 Add `--json` to any command. Results go to stdout. Errors go to stderr as `{"error":{"status":…,"message":…,"operation":…}}` and set the exit codes above. `bgsng ops --json` lists every operation with its group, command, method, path and whether it is destructive. `bgsng doctor --json` reports the version, base URL, config file, spec size and token state, without the token's value.
 
+## MCP server
+
+`bgsng mcp` serves every bgsng command as an MCP tool over stdio, using the same token, config and safety checks as the CLI. Register it with your client:
+
+```sh
+claude mcp add bgsng -- ~/.local/bin/bgsng mcp      # Claude Code
+```
+
+```toml
+# Codex: ~/.codex/config.toml
+[mcp_servers.bgsng]
+command = "/Users/you/.local/bin/bgsng"
+args = ["mcp"]
+```
+
+Keep the server name short (`bgsng`): Claude shows tools as `mcp__<server>__<tool>`, and the whole name must fit in 64 characters.
+
+- **One tool per command.** bgsng's own commands take their path (`bgsng auth login` is `auth_login`, `bgsng self-update` is `self_update`). An API operation takes its command name (`get-organization-collaborator-project-access-counts` is `get_organization_collaborator_project_access_counts`), or its group and command when another operation or tool has the same command name (`errors list` is `errors_list`). Flags and arguments become tool arguments, `--all`, `--limit`, `--per-page`, `--dry-run` and `--verbose` included. `ops` maps operation ids to commands.
+- **Results** are what `--json` prints. A usage error or a failed call comes back as a tool error, with the JSON error from stderr.
+- **Bodies** are inline JSON; `@file` and stdin are not available.
+- **The base URL** is fixed when the server starts (`bgsng mcp --base-url URL`, `BGSNG_BASE_URL`, then config). No tool can change it for the running server.
+- **Signing in:** `auth_login` imports `BUGSNAG_AUTH_TOKEN` from the server's environment, as `auth login --from-env` does; the token is never a tool argument or in a result.
+- **Confirmation:** destructive tools (the same ones the CLI confirms) ask you through your client before anything is sent. So do `auth_logout`, `auth_login` when a token is already stored, `self_update` (but not `check`) and setting or removing the configured `base-url`, which later runs send the token to. A client that cannot ask gets a refusal; start the server with `bgsng mcp --allow-destructive` to allow those tools without asking, the MCP equivalent of `--yes`.
+- **Protocol:** MCP 2025-11-25 and earlier, over newline-delimited JSON-RPC. A 2026-07-28 client that also speaks the older protocol falls back to it.
+
 ## Updating the spec
 
 ```sh
@@ -139,7 +164,3 @@ scripts/release.sh 0.2.0
 `release.sh` makes no commits. Before changing anything it checks the version is plain `x.y.z` and matches `Cargo.toml`, that HEAD is a clean, pushed `main`, the tag is unused, the signing identity resolves, the `notary` notarytool keychain profile works and the `gh` account can see the repository. Then it runs fmt, clippy, the tests and `cargo deny`, builds an arm64 binary with the builder's folders remapped out of its embedded source paths, refuses it if `scripts/check-private.sh` still finds the builder's home path, username, git email or hostname in it, signs it with hardened runtime, notarizes it (uploaded inside a throwaway zip, since notarytool takes no bare binaries), confirms Apple's notarization record covers that exact binary, writes the checksum, and only then tags HEAD, pushes the tag, creates the GitHub release and installs the published build with `install.sh`. `BGSNG_NOTARY_PROFILE` picks a different notary profile.
 
 What stays private: the signing certificate's private key and the notarization credentials live in the keychain (the `notary` profile) and are never read by these scripts, printed or committed; the certificate is chosen by hash, so no script names anyone. What a release does show is what every signed Mac binary shows: the certificate's holder name and Team ID inside the code signature. `git tag` makes a plain tag, which records no tagger.
-
-## Later
-
-A stdio MCP server (`bgsng mcp`) built on the same library is planned as a second front end. It will match the CLI feature for feature, with destructive calls confirmed by you through your MCP client.

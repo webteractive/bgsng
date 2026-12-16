@@ -2,7 +2,7 @@
 # Release build for Apple Silicon, published as the binary itself (nothing to unpack
 # on install) with its checksum and an ssh-keygen signature from the release key file
 # (BGSNG_RELEASE_KEY_FILE). No Apple code signing or notarization: install.sh and
-# self-update download through gh, which does not quarantine the file, and verify the
+# self-update download it themselves, which does not quarantine the file, and verify the
 # signature against the public key they carry.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

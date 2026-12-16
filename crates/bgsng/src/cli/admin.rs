@@ -142,7 +142,7 @@ pub fn commands() -> Vec<Command> {
             ),
         Command::new("doctor").about("Check the token, base URL, config and embedded spec"),
         Command::new("self-update")
-            .about("Replace this bgsng with the latest release (needs the gh CLI)")
+            .about("Replace this bgsng with the latest release from GitHub")
             .arg(
                 Arg::new("check")
                     .long("check")
@@ -362,7 +362,13 @@ pub fn self_update(ctx: &mut Ctx, m: &ArgMatches, json: bool) -> Result<i32> {
         .and_then(std::fs::canonicalize)
         .map_err(|e| Error::Update(format!("could not find this bgsng's path: {e}")))?;
     let check = m.get_flag("check");
-    let outcome = update::self_update(&*ctx.runner, crate::version::VERSION, &exe, check)?;
+    let outcome = update::self_update(
+        &ctx.releases,
+        &*ctx.runner,
+        crate::version::VERSION,
+        &exe,
+        check,
+    )?;
     let (current, latest, available, updated) = match &outcome {
         Outcome::Current { version } => (version.clone(), version.clone(), false, false),
         Outcome::Available { current, latest } => (current.clone(), latest.clone(), true, false),

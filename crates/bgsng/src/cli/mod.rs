@@ -235,7 +235,9 @@ pub fn send_prepared(
     g: &GlobalOpts,
 ) -> Result<()> {
     let destructive = match op {
-        Some(op) => safety::is_destructive(op, req.body.as_ref()),
+        Some(op) => {
+            safety::is_destructive(op, req.body.as_ref()) || safety::unlisted_query(op, &req.url)
+        }
         // A raw path no spec template matches: treat any DELETE or PUT, and any body
         // that asks to delete or discard, as destructive.
         None => safety::method_destroys(req.method) || safety::body_destroys(req.body.as_ref()),

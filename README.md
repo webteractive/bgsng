@@ -8,14 +8,14 @@ The command tree is built at startup from Bugsnag's official OpenAPI spec, which
 
 bgsng runs on macOS on Apple Silicon.
 
-From a release, with the [gh CLI](https://cli.github.com) installed and logged in:
+From a release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/webteractive/bgsng/main/install.sh | bash
 bgsng self-update            # later: replace it with the newest release (--check only reports)
 ```
 
-`install.sh` downloads the newest release into `~/.local/bin`. A release is the binary itself plus its SHA-256 checksum and a signature, so there is nothing to unpack. Releases carry no Apple code signature and are not notarized. `install.sh` and `self-update` download through gh, which does not mark the file as quarantined, so macOS runs it; a copy downloaded in a browser is quarantined and macOS refuses to open it, so install with the script instead. Before the binary ever runs, both check the checksum (the download is whole) and the signature, an `ssh-keygen -Y sign` signature in the `bgsng-release` namespace, against the release key's public half that they carry (it was made with that key, so someone who can only publish to the repository cannot pass off a build of their own). Then they check that the binary reports the release's exact version (so an older build under a newer tag cannot roll you back). They replace nothing when a check fails. `self-update` will not replace a cargo build under `target/`.
+`install.sh` downloads the newest release into `~/.local/bin`. A release is the binary itself plus its SHA-256 checksum and a signature, so there is nothing to unpack. Releases carry no Apple code signature and are not notarized. `install.sh` and `self-update` download it straight from this repository's public release page over https, with no login and no other tool to install. Files they download are not marked as quarantined, so macOS runs them; a copy downloaded in a browser is quarantined and macOS refuses to open it, so install with the script instead. Before the binary ever runs, both check the checksum (the download is whole) and the signature, an `ssh-keygen -Y sign` signature in the `bgsng-release` namespace, against the release key's public half that they carry (it was made with that key, so someone who can only publish a release cannot pass off a build of their own). Then they check that the binary reports the release's exact version (so an older build under a newer tag cannot roll you back). They replace nothing when a check fails. The script itself comes from this repository's `main` branch, so a first install trusts whoever can push there; after that, `self-update` uses the key already built into your copy. `self-update` will not replace a cargo build under `target/`.
 
 From source, with Rust (rustup picks up the pinned 1.92 from `rust-toolchain.toml`):
 
@@ -87,7 +87,7 @@ bgsng api PATCH /projects/ID/errors/ID --body '{"operation":"fix"}'
 
 ## Safety
 
-Destructive calls ask for confirmation at a terminal and need `--yes` otherwise. These are every `DELETE`, every `PUT` (it replaces the whole resource, such as a project's assignment rules or a SCIM user), a fixed list of operations such as data deletion requests and SCIM patches that can remove members, and error updates whose operation is `delete` or `discard`, whether that operation is in the body or the query string. Without a terminal and without `--yes`, bgsng exits 5 and sends nothing. `bgsng api` normalises its path (dropping empty segments; refusing `.` and `..` segments, encoded ones such as `%2e%2e` too, encoded slashes or backslashes, `#`, and spaces or control characters) and matches it against the spec, so a raw call is checked the same way; a raw call no template matches is still treated as destructive when it is a `DELETE` or `PUT` or its body asks to delete or discard. Path values such as `--error-id` may not be `.` or `..`.
+Destructive calls ask for confirmation at a terminal and need `--yes` otherwise. These are every `DELETE`, every `PUT` (it replaces the whole resource, such as a project's assignment rules or a SCIM user), a fixed list of operations such as data deletion requests and SCIM patches that can remove members, and error updates whose operation is `delete` or `discard`, whether that operation is in the body or the query string. A write with a query parameter the spec does not list for it asks too, since a server may read an oddly spelled one as `operation`. Without a terminal and without `--yes`, bgsng exits 5 and sends nothing. `bgsng api` normalises its path (dropping empty segments; refusing `.` and `..` segments, encoded ones such as `%2e%2e` too, encoded slashes or backslashes, `#`, and spaces or control characters) and matches it against the spec, so a raw call is checked the same way; a raw call no template matches is still treated as destructive when it is a `DELETE` or `PUT` or its body asks to delete or discard. Path values such as `--error-id` may not be `.` or `..`, and on a write may not contain slashes or backslashes (project and organization names may; they are looked up first).
 
 Text from the API is shown with control and bidirectional characters escaped, so an error message cannot rewrite your terminal. bgsng never follows a redirect (it would replay the call, token included, somewhere nobody asked for); a 3xx is reported as an error. It stops reading a response past 64 MiB, and a `--body` from a file or stdin past 10 MiB; `--body @path` reads only regular files.
 
@@ -108,12 +108,12 @@ The file is `~/.config/bgsng/config.toml`, or the path in `BGSNG_CONFIG`. It hol
 | Code | Meaning |
 |---|---|
 | 0 | OK |
-| 1 | API error (4xx/5xx other than 401 and 429), `config get` of an unset key, or `self-update` refused a download (checksum, signature or version) |
+| 1 | API error (4xx/5xx other than 401 and 429), `config get` of an unset key, or `self-update` found no release or refused a download (checksum, signature or version) |
 | 2 | Usage: bad flag, missing value, unknown or ambiguous name |
 | 3 | No token, or Bugsnag rejected it (401); also `auth status` and `doctor` when the token is missing or rejected |
 | 4 | Still rate-limited after the retries |
 | 5 | Destructive call not confirmed |
-| 6 | Network failure, including `auth status` and `doctor` when Bugsnag cannot be reached |
+| 6 | Network failure, including `auth status` and `doctor` when Bugsnag cannot be reached, and `self-update` when GitHub cannot be |
 
 ## For agents and scripts
 
@@ -165,7 +165,7 @@ Releases are signed with an ed25519 key file kept outside the repository, `~/.co
 scripts/release.sh 0.2.0
 ```
 
-`release.sh` makes no commits. Before changing anything it checks the version is plain `x.y.z`, that the release key file is the key `install.sh` trusts, that the version matches `Cargo.toml`, that HEAD is a clean, pushed `main`, the tag is unused and the `gh` account can see the repository. Then it runs fmt, clippy, the tests and `cargo deny`, builds an arm64 binary with the builder's folders remapped out of its embedded source paths, refuses it if `scripts/check-private.sh` still finds the builder's home path, username, git email or hostname in it, writes the checksum, signs the binary and checks the signature the way `install.sh` will, and only then tags HEAD, pushes the tag, creates the GitHub release and installs the published build with `install.sh`. `git tag` makes a plain tag, which records no tagger.
+`release.sh` makes no commits. Before changing anything it checks the version is plain `x.y.z`, that the release key file is the key `install.sh` trusts, that the version matches `Cargo.toml`, that HEAD is a clean, pushed `main`, the tag is unused, the `gh` account can see the repository, and the repository is public (installs download without a login). Then it runs fmt, clippy, the tests and `cargo deny`, builds an arm64 binary with the builder's folders remapped out of its embedded source paths, refuses it if `scripts/check-private.sh` still finds the builder's home path, username, git email or hostname in it, writes the checksum, signs the binary and checks the signature the way `install.sh` will, and only then tags HEAD, pushes the tag, creates the GitHub release and installs the published build with `install.sh`. `git tag` makes a plain tag, which records no tagger.
 
 ## Security
 

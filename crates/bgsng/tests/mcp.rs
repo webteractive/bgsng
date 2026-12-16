@@ -635,6 +635,71 @@ fn query_operation_delete_needs_confirmation() {
 }
 
 #[test]
+fn a_delete_hidden_in_an_unusual_query_needs_confirmation() {
+    // Rack-style servers read `[operation]` as `operation` and may split on `;`, so any
+    // query parameter the spec does not list for a write asks first.
+    let body = json!({"operation": "fix"});
+    let calls = [
+        call(
+            1,
+            "bulk_update_errors",
+            json!({"project_id": "515fb9337c1074f6fd000003", "body": body,
+                "query": ["[operation]=delete"]}),
+        ),
+        call(
+            2,
+            "api",
+            json!({"method": "PATCH", "body": body,
+                "path": "/projects/515fb9337c1074f6fd000003/errors?error_ids[]=a;operation=delete"}),
+        ),
+        call(
+            3,
+            "api",
+            json!({"method": "PATCH", "body": body, "query": ["operation=Delete"],
+                "path": "/projects/515fb9337c1074f6fd000003/errors/e1"}),
+        ),
+    ];
+    let server = MockServer::start();
+    let sent = server.mock(|when, then| {
+        when.any_request();
+        then.status(200).json_body(json!({}));
+    });
+    let mut lines = vec![init()];
+    lines.extend(calls);
+    let msgs = api_session(&server, &lines);
+    for id in 1..=3 {
+        let (text, is_error) = result_text(&msgs, id);
+        assert!(is_error, "{id}: {text}");
+        assert!(text.contains("--allow-destructive"), "{id}: {text}");
+    }
+    sent.assert_calls(0);
+}
+
+#[test]
+fn a_listed_query_parameter_on_a_write_does_not_ask() {
+    let server = MockServer::start();
+    let sent = server.mock(|when, then| {
+        when.any_request();
+        then.status(200).json_body(json!({}));
+    });
+    let msgs = api_session(
+        &server,
+        &[
+            init(),
+            call(
+                1,
+                "api",
+                json!({"method": "PATCH", "body": {"operation": "fix"},
+                    "path": "/projects/515fb9337c1074f6fd000003/errors?error_ids[]=a&error_ids[]=b"}),
+            ),
+        ],
+    );
+    let (text, is_error) = result_text(&msgs, 1);
+    assert!(!is_error, "{text}");
+    sent.assert_calls(1);
+}
+
+#[test]
 fn unmatched_raw_write_needs_confirmation() {
     let server = MockServer::start();
     let m = server.mock(|when, then| {

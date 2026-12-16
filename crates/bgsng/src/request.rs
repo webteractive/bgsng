@@ -6,6 +6,7 @@ use std::io::Read;
 
 use serde_json::{Map, Value};
 
+use crate::cli::generated::DEFAULTED;
 use crate::error::{Error, Result};
 use crate::names::{Origin, flag_name};
 use crate::spec::{Method, Operation};
@@ -142,6 +143,19 @@ pub fn prepare(base_url: &str, op: &Operation, input: &CallInput) -> Result<Prep
         if value == "." || value == ".." {
             return Err(Error::Usage(format!(
                 "--{} cannot be {value:?}",
+                flag_name(op, &p.name, Origin::Path)
+            )));
+        }
+        // A server or proxy that decodes %2F would route a write somewhere else, the
+        // reason `bgsng api` refuses encoded slashes. Reads keep them: feature flag and
+        // span names may hold one. So do projects and organizations, which are looked up
+        // and replaced by their id before anything is sent.
+        if op.method != Method::Get
+            && !DEFAULTED.contains(&p.name.as_str())
+            && value.contains(['/', '\\'])
+        {
+            return Err(Error::Usage(format!(
+                "--{} may not contain slashes or backslashes (got {value:?})",
                 flag_name(op, &p.name, Origin::Path)
             )));
         }
@@ -341,6 +355,21 @@ mod tests {
             matches!(&err, Error::Usage(m) if m.contains("--project-id")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn slashes_in_a_write_path_value_are_rejected() {
+        // A server or proxy that decodes %2F would route the write somewhere else.
+        for bad in ["e/../../x", "a/b", "a\\b"] {
+            let input = CallInput {
+                path: path(&[("project_id", "abc"), ("error_id", bad)]),
+                body: Some(json!({"operation": "fix"})),
+                ..Default::default()
+            };
+            let err = prepare("http://x", op("updateErrorOnProject"), &input).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{bad}");
+            assert!(err.message().contains("--error-id"), "{err:?}");
+        }
     }
 
     #[test]

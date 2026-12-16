@@ -29,6 +29,9 @@ git fetch --quiet origin main
 # gh has one active account; show which one will publish before anything changes.
 ACCOUNT="$(gh api user --jq .login)" || die "gh is not authenticated"
 gh repo view "$REPO" >/dev/null 2>&1 || die "gh account $ACCOUNT cannot see $REPO; switch with gh auth switch"
+# install.sh and self-update download without a login, so nobody could install a
+# release of a private repository, this script's last step included.
+[ "$(gh repo view "$REPO" --json visibility -q .visibility)" = PUBLIC ] || die "$REPO is not public, so install.sh could not download the release; make it public first"
 echo "releasing bgsng $VERSION as gh account $ACCOUNT"
 
 cargo fmt --all -- --check

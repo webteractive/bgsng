@@ -1,4 +1,4 @@
-//! install.sh against a fake gh that serves a shell script as the release binary,
+//! install.sh against a fake curl that serves a shell script as the release binary,
 //! signed with a throwaway key that a copy of install.sh trusts in place of the
 //! release key.
 
@@ -7,7 +7,7 @@ use std::process::Command;
 
 const KEYGEN: &str = "/usr/bin/ssh-keygen";
 
-/// Who signs the release the fake gh serves.
+/// Who signs the release the fake curl serves.
 #[derive(Clone, Copy)]
 enum Signer {
     /// The key the copy of install.sh trusts.
@@ -18,48 +18,74 @@ enum Signer {
     Nobody,
 }
 
-/// A gh that serves `binary` as the release asset of `tag`, with a checksum that is
-/// right unless `wrong_sum` and a signature from `signer`. It fails unless asked for
-/// exactly the binary, its checksum and its signature by name.
-fn fake_gh(bin: &Path, keys: &Path, tag: &str, binary: &str, wrong_sum: bool, signer: Signer) {
+const PAGE: &str = "https://github.com/webteractive/bgsng/releases";
+
+/// A curl that serves `binary` as the release asset of `tag`, with a checksum that is
+/// right unless `wrong_sum` and a signature from `signer`. `/releases/latest` ends at
+/// the tag's page, or at `latest` when given. Any other URL is a 404, and any call
+/// that allows plain http fails. gh is there only to prove it is never run.
+fn fake_curl(
+    bin: &Path,
+    keys: &Path,
+    tag: &str,
+    binary: &str,
+    wrong_sum: bool,
+    signer: Signer,
+    latest: Option<&str>,
+) {
+    let version = tag.trim_start_matches('v');
+    let asset = format!("bgsng-{version}-macos-arm64");
+    let latest = latest.map_or(format!("{PAGE}/tag/{tag}"), String::from);
     let sum = if wrong_sum {
-        "echo 0000 > \"$DIR/$SUM\"".to_string()
+        "echo 0000".to_string()
     } else {
-        "/usr/bin/shasum -a 256 \"$DIR/$BIN\" | awk '{print $1}' > \"$DIR/$SUM\"".to_string()
+        "/usr/bin/shasum -a 256 \"$STORE/asset\" | awk '{print $1}'".to_string()
     };
     let sign = match signer {
-        Signer::Trusted => format!(
-            "{KEYGEN} -Y sign -q -f '{}' -n bgsng-release \"$DIR/$BIN\"",
-            keys.join("trusted").display()
+        Signer::Nobody => "echo 'curl: (22) 404' >&2; exit 22".to_string(),
+        Signer::Trusted | Signer::Other => format!(
+            "{KEYGEN} -Y sign -q -f '{}' -n bgsng-release < \"$STORE/asset\" > \"$OUT\"",
+            keys.join(if matches!(signer, Signer::Trusted) {
+                "trusted"
+            } else {
+                "other"
+            })
+            .display()
         ),
-        Signer::Other => format!(
-            "{KEYGEN} -Y sign -q -f '{}' -n bgsng-release \"$DIR/$BIN\"",
-            keys.join("other").display()
-        ),
-        Signer::Nobody => "true".to_string(),
     };
     let script = format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
-echo "$*" >> "$HOME/gh.log"
-case "$1 $2" in
-  "release view") echo '{tag}' ;;
-  "release download")
-    # release download TAG --repo REPO -p BIN -p SUM -p SIG -D DIR
-    [ "$6" = -p ] && [ "$8" = -p ] && [ "${{10}}" = -p ] && [ "${{12}}" = -D ] || {{ echo "fake gh: unexpected $*" >&2; exit 1; }}
-    BIN="$7"; SUM="$9"; SIG="${{11}}"; DIR="${{13}}"
-    [ "$SUM" = "$BIN.sha256" ] && [ "$SIG" = "$BIN.sig" ] || {{ echo "fake gh: unexpected $*" >&2; exit 1; }}
-    printf '%s' '{binary}' > "$DIR/$BIN"
-    {sum}
-    {sign}
-    ;;
-  *) echo "fake gh: $*" >&2; exit 1 ;;
+echo "$*" >> "$HOME/curl.log"
+STORE="$HOME/store"; mkdir -p "$STORE"
+printf '%s' '{binary}' > "$STORE/asset"
+case " $* " in *" --proto =https "*) ;; *) echo "fake curl: plain http allowed: $*" >&2; exit 1 ;; esac
+OUT=""; URL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) OUT="$2"; shift ;;
+    -w|--proto|--connect-timeout) shift ;;
+    https://*) URL="$1" ;;
+  esac
+  shift
+done
+case "$URL" in
+  {PAGE}/latest) printf '%s' '{latest}' ;;
+  {PAGE}/download/{tag}/{asset}) cp "$STORE/asset" "$OUT" ;;
+  {PAGE}/download/{tag}/{asset}.sha256) {sum} > "$OUT" ;;
+  {PAGE}/download/{tag}/{asset}.sig) {sign} ;;
+  *) echo "curl: (22) 404 $URL" >&2; exit 22 ;;
 esac
 "#
     );
-    let gh = bin.join("gh");
-    std::fs::write(&gh, script).unwrap();
-    Command::new("chmod").arg("+x").arg(&gh).status().unwrap();
+    for (name, text) in [
+        ("curl", script.as_str()),
+        ("gh", "#!/bin/sh\ntouch \"$HOME/gh-ran\"\nexit 1\n"),
+    ] {
+        let path = bin.join(name);
+        std::fs::write(&path, text).unwrap();
+        Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+    }
 }
 
 struct Run {
@@ -70,9 +96,9 @@ struct Run {
 
 impl Run {
     fn downloaded(&self) -> bool {
-        std::fs::read_to_string(self.tmp.path().join("home/gh.log"))
+        std::fs::read_to_string(self.tmp.path().join("home/curl.log"))
             .unwrap_or_default()
-            .contains("release download")
+            .contains("/download/")
     }
     fn installed(&self) -> bool {
         self.tmp.path().join("home/.local/bin/bgsng").exists()
@@ -108,6 +134,16 @@ fn install(tag: &str, binary: &str, wrong_sum: bool) -> Run {
 }
 
 fn install_signed(tag: &str, binary: &str, wrong_sum: bool, signer: Signer) -> Run {
+    install_from(tag, binary, wrong_sum, signer, None)
+}
+
+fn install_from(
+    tag: &str,
+    binary: &str,
+    wrong_sum: bool,
+    signer: Signer,
+    latest: Option<&str>,
+) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
     let home = tmp.path().join("home");
@@ -117,7 +153,7 @@ fn install_signed(tag: &str, binary: &str, wrong_sum: bool, signer: Signer) -> R
     }
     let trusted = public_key(&keys, "trusted");
     public_key(&keys, "other");
-    fake_gh(&bin, &keys, tag, binary, wrong_sum, signer);
+    fake_curl(&bin, &keys, tag, binary, wrong_sum, signer, latest);
     let script = tmp.path().join("install.sh");
     std::fs::write(
         &script,
@@ -158,6 +194,16 @@ fn installs_a_release_that_reports_its_tag() {
     assert!(r.ok, "{}", r.text);
     assert!(r.installed());
     assert!(r.text.contains("bgsng 9.9.9"), "{}", r.text);
+    assert!(!r.tmp.path().join("home/gh-ran").exists(), "ran gh");
+}
+
+#[test]
+fn with_no_release_yet_it_says_so() {
+    // GitHub sends /releases/latest to the releases page when there are none.
+    let r = install_from("v9.9.9", "x", false, Signer::Trusted, Some(PAGE));
+    assert!(!r.ok, "{}", r.text);
+    assert!(r.text.contains("no release to install yet"), "{}", r.text);
+    assert!(!r.downloaded());
 }
 
 #[test]
@@ -216,7 +262,8 @@ fn an_unsigned_release_is_refused_before_it_runs() {
     let r = install_signed("v9.9.9", &reporting("9.9.9"), false, Signer::Nobody);
     assert!(!r.ok, "{}", r.text);
     assert!(
-        r.text.contains("not signed by the bgsng release key"),
+        r.text
+            .contains("could not download bgsng-9.9.9-macos-arm64.sig"),
         "{}",
         r.text
     );

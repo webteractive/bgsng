@@ -1161,29 +1161,38 @@ fn a_bad_base_url_in_config_can_still_be_fixed_with_config() {
 
 // ---- self-update ----
 
-struct LatestIs(&'static str);
+/// A release site whose newest release is `tag`.
+fn latest_is(tag: &str) -> MockServer {
+    let site = MockServer::start();
+    let page = format!("/webteractive/bgsng/releases/tag/{tag}");
+    site.mock(|when, then| {
+        when.method(httpmock::Method::HEAD)
+            .path("/webteractive/bgsng/releases/latest");
+        then.status(302).header("Location", &page);
+    });
+    site.mock(|when, then| {
+        when.method(httpmock::Method::HEAD).path(&page);
+        then.status(200);
+    });
+    site
+}
 
-impl bgsng::update::Runner for LatestIs {
-    fn run(&self, program: &str, args: &[&str]) -> std::io::Result<bgsng::update::Output> {
-        assert_eq!(program, "gh", "only gh is reached in these tests: {args:?}");
-        Ok(bgsng::update::Output {
-            ok: true,
-            stdout: format!("{}\n", self.0),
-            stderr: String::new(),
-        })
-    }
+fn updating_from(site: &MockServer) -> (Ctx, bgsng::ctx::Captured) {
+    let (mut ctx, cap) = Ctx::for_test();
+    ctx.releases = bgsng::update::Releases::at(site.base_url());
+    (ctx, cap)
 }
 
 #[test]
 fn self_update_reports_up_to_date_and_available() {
     let current = env!("CARGO_PKG_VERSION");
-    let (mut ctx, cap) = Ctx::for_test();
-    ctx.runner = Box::new(LatestIs(Box::leak(format!("v{current}").into_boxed_str())));
+    let site = latest_is(&format!("v{current}"));
+    let (mut ctx, cap) = updating_from(&site);
     assert_eq!(run_with(&mut ctx, &["bgsng", "self-update"]), 0);
     assert!(cap.stdout().contains("up to date"), "{}", cap.stdout());
 
-    let (mut ctx, cap) = Ctx::for_test();
-    ctx.runner = Box::new(LatestIs("v99.0.0"));
+    let site = latest_is("v99.0.0");
+    let (mut ctx, cap) = updating_from(&site);
     assert_eq!(
         run_with(&mut ctx, &["bgsng", "self-update", "--check", "--json"]),
         0
@@ -1196,17 +1205,17 @@ fn self_update_reports_up_to_date_and_available() {
 
 #[test]
 fn self_update_never_replaces_a_cargo_build() {
-    let (mut ctx, cap) = Ctx::for_test();
-    ctx.runner = Box::new(LatestIs("v99.0.0"));
+    let site = latest_is("v99.0.0");
+    let (mut ctx, cap) = updating_from(&site);
     assert_eq!(run_with(&mut ctx, &["bgsng", "self-update"]), 2);
     assert!(cap.stderr().contains("cargo build"), "{}", cap.stderr());
 }
 
 #[test]
-fn self_update_without_gh_says_how_to_get_it() {
+fn self_update_offline_is_a_network_failure() {
     let (mut ctx, cap) = Ctx::for_test();
-    assert_eq!(run_with(&mut ctx, &["bgsng", "self-update", "--check"]), 2);
-    assert!(cap.stderr().contains("gh"), "{}", cap.stderr());
+    assert_eq!(run_with(&mut ctx, &["bgsng", "self-update", "--check"]), 6);
+    assert!(cap.stderr().contains("releases"), "{}", cap.stderr());
 }
 
 #[test]
@@ -1222,4 +1231,13 @@ fn a_raw_put_to_an_unknown_path_asks_first() {
     );
     assert_eq!(code, 5, "{err}");
     put.assert_calls(0);
+}
+
+#[test]
+fn a_dry_run_write_accepts_a_project_name_with_a_slash() {
+    // Dry runs show the name as given; a real send looks it up and uses the id.
+    let (mut ctx, cap) = Ctx::for_test();
+    let args = ["bgsng", "fix", "e1", "--project", "team/app", "--dry-run"];
+    assert_eq!(run_with(&mut ctx, &args), 0, "{}", cap.stderr());
+    assert!(cap.stdout().contains("team%2Fapp"), "{}", cap.stdout());
 }

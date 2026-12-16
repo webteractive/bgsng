@@ -1,19 +1,23 @@
 //! `bgsng self-update`: replaces this binary with the latest published release.
 //!
-//! Downloads go through the gh CLI, so bgsng never holds a GitHub token, and
-//! nothing gh returns is trusted until it passes three checks: the checksum (the
-//! download is whole), an ssh-keygen signature from the release key whose public half
-//! is built in (who built it), and the version the binary reports (no rollback under a
-//! newer tag). Releases carry no Apple code signature. shasum, sh and ssh-keygen are
-//! called by absolute path so a planted copy earlier on PATH cannot vouch for a
-//! download.
+//! Downloads come straight from the repository's public release page, over https and
+//! without any credential, and nothing is trusted until it passes three checks: the
+//! checksum (the download is whole), an ssh-keygen signature from the release key whose
+//! public half is built in (who built it), and the version the binary reports (no
+//! rollback under a newer tag). Releases carry no Apple code signature. shasum, sh and
+//! ssh-keygen are called by absolute path so a planted copy earlier on PATH cannot
+//! vouch for a download.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 
 pub const REPO: &str = "webteractive/bgsng";
-const GH: &str = "gh";
+/// A release binary is a few megabytes; its checksum and signature are a few lines.
+const MAX_BINARY: u64 = 64 * 1024 * 1024;
+const MAX_SIDECAR: u64 = 64 * 1024;
 const SHASUM: &str = "/usr/bin/shasum";
 const SH: &str = "/bin/sh";
 /// The public half of the release-signing key. install.sh carries the same line.
@@ -28,9 +32,8 @@ pub const NAMESPACE: &str = "bgsng-release";
 const VERIFY_SCRIPT: &str = "exec /usr/bin/ssh-keygen -Y verify -f \"$1\" -I bgsng-release -n bgsng-release -s \"$2\" < \"$3\"";
 
 /// Checks that `sig` is `key`'s signature over `file` in the release namespace.
-/// `dir` holds the allowed-signers file ssh-keygen needs; keep it apart from the
-/// download, so nothing the download put there can stand in for it. The file is
-/// created fresh, never through whatever already sits at its name.
+/// `dir` holds the allowed-signers file ssh-keygen needs. The file is created fresh,
+/// never through whatever already sits at its name.
 fn verify_signature(
     runner: &dyn Runner,
     dir: &Path,
@@ -68,6 +71,100 @@ fn verify_signature(
             file.file_name().unwrap_or_default().to_string_lossy()
         )))
     }
+}
+
+/// Where releases are published. Always `Releases::github()` outside the tests.
+pub struct Releases {
+    base: String,
+}
+
+impl Releases {
+    pub fn github() -> Releases {
+        Releases::at("https://github.com")
+    }
+
+    pub fn at(base: impl Into<String>) -> Releases {
+        Releases { base: base.into() }
+    }
+
+    /// The repository's releases page.
+    fn page(&self) -> String {
+        format!("{}/{REPO}/releases", self.base)
+    }
+
+    /// Follows redirects, since GitHub hands out releases through them, and carries no
+    /// credential. Plain http is refused at every hop unless the base itself is http,
+    /// which only tests use.
+    fn client(&self) -> Result<reqwest::blocking::Client> {
+        reqwest::blocking::Client::builder()
+            .user_agent(format!("bgsng/{}", crate::version::VERSION))
+            .https_only(self.base.starts_with("https://"))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|e| Error::Network(format!("could not set up the download: {e}")))
+    }
+
+    /// The newest release's tag, read from where `/releases/latest` redirects. That page
+    /// needs no login and, unlike the GitHub API, has no small hourly limit.
+    fn latest_tag(&self) -> Result<String> {
+        let page = self.page();
+        let res = self
+            .client()?
+            .head(format!("{page}/latest"))
+            .send()
+            .map_err(|e| unreachable_site(&page, e))?;
+        if !res.status().is_success() {
+            return Err(Error::Update(format!(
+                "{page} answered HTTP {}; the repository may be private or have moved",
+                res.status().as_u16()
+            )));
+        }
+        match res.url().path().split_once("/releases/tag/") {
+            Some((_, tag)) => Ok(tag.to_string()),
+            None => Err(Error::Update(format!(
+                "there is no release to update to yet; see {page}"
+            ))),
+        }
+    }
+
+    /// Saves one asset of `tag` as the new file `to`, refusing more than `max` bytes.
+    fn download(&self, tag: &str, asset: &str, to: &Path, max: u64) -> Result<()> {
+        let url = format!("{}/download/{tag}/{asset}", self.page());
+        let res = self
+            .client()?
+            .get(&url)
+            .send()
+            .map_err(|e| unreachable_site(&url, e))?;
+        if !res.status().is_success() {
+            return Err(Error::Update(format!(
+                "could not download {asset} from release {tag} (HTTP {}); nothing was replaced",
+                res.status().as_u16()
+            )));
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)
+            .map_err(|e| Error::Update(format!("could not write {}: {e}", to.display())))?;
+        let copied = std::io::copy(&mut res.take(max + 1), &mut file).map_err(|e| {
+            Error::Network(format!(
+                "the download of {asset} stopped early ({e}); nothing was replaced"
+            ))
+        })?;
+        if copied > max {
+            return Err(Error::Update(format!(
+                "{asset} is larger than {max} bytes; nothing was replaced"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `without_url` because a failed hop can be a signed storage URL, which is noise.
+fn unreachable_site(url: &str, e: reqwest::Error) -> Error {
+    Error::Network(format!("could not reach {url}: {}", e.without_url()))
 }
 
 /// What an external command printed and whether it succeeded.
@@ -128,10 +225,13 @@ fn show(v: (u64, u64, u64)) -> String {
 }
 
 /// A scratch directory removed when dropped, so a refused update leaves nothing behind.
+/// Only its owner can enter it, whatever the umask, so nobody else can swap a download
+/// after it is checked.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Result<Scratch> {
+        use std::os::unix::fs::DirBuilderExt;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -142,7 +242,9 @@ impl Scratch {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("bgsng-update-{}-{nanos}-{n}", std::process::id()));
-        std::fs::create_dir(&dir)
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
             .map_err(|e| Error::Update(format!("could not create {}: {e}", dir.display())))?;
         Ok(Scratch(dir))
     }
@@ -155,27 +257,9 @@ impl Drop for Scratch {
 }
 
 fn run(runner: &dyn Runner, program: &str, args: &[&str]) -> Result<Output> {
-    runner.run(program, args).map_err(|e| {
-        if program == GH && e.kind() == std::io::ErrorKind::NotFound {
-            Error::Usage(
-                "self-update needs the gh CLI: brew install gh, then gh auth login with an account that can see webteractive/bgsng".into(),
-            )
-        } else {
-            Error::Update(format!("could not run {program}: {e}"))
-        }
-    })
-}
-
-fn gh(runner: &dyn Runner, args: &[&str], what: &str) -> Result<Output> {
-    let out = run(runner, GH, args)?;
-    if out.ok {
-        Ok(out)
-    } else {
-        Err(Error::Network(format!(
-            "gh could not {what} ({}); check `gh auth status` and that the account can see {REPO}",
-            out.stderr.trim()
-        )))
-    }
+    runner
+        .run(program, args)
+        .map_err(|e| Error::Update(format!("could not run {program}: {e}")))
 }
 
 /// A binary under a cargo `target/` directory is a development build; updating it
@@ -184,19 +268,16 @@ fn is_cargo_build(exe: &Path) -> bool {
     exe.components().any(|c| c.as_os_str() == "target")
 }
 
-pub fn self_update(runner: &dyn Runner, current: &str, exe: &Path, check: bool) -> Result<Outcome> {
+pub fn self_update(
+    releases: &Releases,
+    runner: &dyn Runner,
+    current: &str,
+    exe: &Path,
+    check: bool,
+) -> Result<Outcome> {
     let installed = parse_version(current)
         .ok_or_else(|| Error::Update(format!("this build's version {current:?} is not x.y.z")))?;
-    let tag = gh(
-        runner,
-        &[
-            "release", "view", "--repo", REPO, "--json", "tagName", "-q", ".tagName",
-        ],
-        "read the latest release",
-    )?
-    .stdout
-    .trim()
-    .to_string();
+    let tag = releases.latest_tag()?;
     let latest = parse_version(&tag)
         .ok_or_else(|| Error::Update(format!("the latest release tag {tag:?} is not a version")))?;
     if latest <= installed {
@@ -218,28 +299,17 @@ pub fn self_update(runner: &dyn Runner, current: &str, exe: &Path, check: bool) 
         )));
     }
     let scratch = Scratch::new()?;
-    let dir = scratch.0.to_string_lossy().into_owned();
     // The release assets are the binary itself, its checksum and its signature:
     // nothing to unpack, so nothing unverified is ever expanded onto disk.
     let asset = format!("bgsng-{}-macos-arm64", show(latest));
     let sum = format!("{asset}.sha256");
     let sig = format!("{asset}.sig");
-    gh(
-        runner,
-        &[
-            "release", "download", &tag, "--repo", REPO, "-p", &asset, "-p", &sum, "-p", &sig,
-            "-D", &dir,
-        ],
-        "download the release",
-    )?;
     let new = scratch.0.join(&asset);
-    if !std::fs::symlink_metadata(&new).is_ok_and(|m| m.file_type().is_file()) {
-        return Err(Error::Update(format!(
-            "the release did not download {asset} as a plain file; nothing was replaced"
-        )));
-    }
+    releases.download(&tag, &asset, &new, MAX_BINARY)?;
+    releases.download(&tag, &sum, &scratch.0.join(&sum), MAX_SIDECAR)?;
+    releases.download(&tag, &sig, &scratch.0.join(&sig), MAX_SIDECAR)?;
     let expected = std::fs::read_to_string(scratch.0.join(&sum))
-        .map_err(|e| Error::Update(format!("the release has no checksum file: {e}")))?;
+        .map_err(|e| Error::Update(format!("could not read the checksum file: {e}")))?;
     let actual = run(runner, SHASUM, &["-a", "256", &new.to_string_lossy()])?.stdout;
     let actual = actual.split_whitespace().next().unwrap_or("");
     if actual.is_empty() || actual != expected.trim() {
@@ -250,10 +320,9 @@ pub fn self_update(runner: &dyn Runner, current: &str, exe: &Path, check: bool) 
     // The checksum says the download is whole, not who built it: anyone who can
     // publish a release can publish a matching checksum. The signature is what ties
     // the binary to the release key, and it is checked before the binary ever runs.
-    let trust = Scratch::new()?;
-    verify_signature(runner, &trust.0, RELEASE_KEY, &new, &scratch.0.join(&sig))?;
-    // Neither says which version it is: an older
-    // bgsng published under a newer tag would roll back.
+    verify_signature(runner, &scratch.0, RELEASE_KEY, &new, &scratch.0.join(&sig))?;
+    // Neither says which version it is: an older bgsng published under a newer tag
+    // would roll back.
     let unreadable = |e: std::io::Error| Error::Update(format!("could not run the download: {e}"));
     {
         use std::os::unix::fs::PermissionsExt;
@@ -310,21 +379,16 @@ pub fn self_update(runner: &dyn Runner, current: &str, exe: &Path, check: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use httpmock::Method::{GET, HEAD};
+    use httpmock::MockServer;
     use std::cell::RefCell;
 
     const HASH: &str = "abc123";
     const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
 
-    /// Plays gh, shasum and the ssh-keygen check; any other program (codesign
-    /// included) fails the test.
-    /// `latest` is the tag gh reports.
+    /// Plays shasum, the ssh-keygen check and the downloaded binary; any other program
+    /// (gh and codesign included) fails the test.
     struct Fake {
-        latest: String,
-        sha_file: String,
-        gh_missing: bool,
-        download_symlink: bool,
-        /// A file the download plants a symlink to, named as ssh-keygen's trust file.
-        plant_signers: Option<PathBuf>,
         /// Whether ssh-keygen accepts the downloaded signature.
         sig_valid: bool,
         /// The allowed-signers file ssh-keygen was given.
@@ -335,16 +399,11 @@ mod tests {
     }
 
     impl Fake {
-        fn new(latest: &str) -> Fake {
+        fn new(new_version: &str) -> Fake {
             Fake {
-                latest: latest.into(),
-                sha_file: format!("{HASH}\n"),
-                gh_missing: false,
-                download_symlink: false,
-                plant_signers: None,
                 sig_valid: true,
                 signers: RefCell::new(String::new()),
-                new_version: latest.trim_start_matches('v').into(),
+                new_version: new_version.into(),
                 calls: RefCell::new(Vec::new()),
             }
         }
@@ -367,47 +426,10 @@ mod tests {
                 .borrow_mut()
                 .push(format!("{program} {}", args.join(" ")));
             match (program, args) {
-                (GH, _) if self.gh_missing => Err(std::io::ErrorKind::NotFound.into()),
-                (GH, ["release", "view", ..]) => ok(&format!("{}\n", self.latest)),
-                // The release assets are the binary, its checksum and its signature.
-                (
-                    GH,
-                    [
-                        "release",
-                        "download",
-                        _tag,
-                        "--repo",
-                        REPO,
-                        "-p",
-                        bin,
-                        "-p",
-                        sum,
-                        "-p",
-                        sig,
-                        "-D",
-                        dir,
-                    ],
-                ) => {
-                    assert_eq!(*sum, format!("{bin}.sha256"));
-                    assert_eq!(*sig, format!("{bin}.sig"));
-                    std::fs::write(Path::new(dir).join(sig), "SIG").unwrap();
-                    if let Some(victim) = &self.plant_signers {
-                        std::os::unix::fs::symlink(victim, Path::new(dir).join("allowed_signers"))
-                            .unwrap();
-                    }
-                    let path = Path::new(dir).join(bin);
-                    if self.download_symlink {
-                        let target = Path::new(dir).join("elsewhere");
-                        std::fs::write(&target, "NEW").unwrap();
-                        std::os::unix::fs::symlink(&target, &path).unwrap();
-                    } else {
-                        std::fs::write(&path, "NEW").unwrap();
-                    }
-                    std::fs::write(Path::new(dir).join(sum), &self.sha_file).unwrap();
-                    ok("")
-                }
                 (SHASUM, ["-a", "256", file]) => ok(&format!("{HASH}  {file}\n")),
-                (SH, ["-c", script, "sh", signers, _sig, _file]) if *script == VERIFY_SCRIPT => {
+                (SH, ["-c", script, "sh", signers, sig, file]) if *script == VERIFY_SCRIPT => {
+                    assert_eq!(std::fs::read_to_string(sig).unwrap(), "SIG");
+                    assert_eq!(std::fs::read_to_string(file).unwrap(), "NEW");
                     *self.signers.borrow_mut() = std::fs::read_to_string(signers).unwrap();
                     Ok(Output {
                         ok: self.sig_valid,
@@ -423,11 +445,67 @@ mod tests {
         }
     }
 
+    const PAGE: &str = "/webteractive/bgsng/releases";
+    const ASSET: &str = "bgsng-0.2.0-macos-arm64";
+
+    /// `/releases/latest` redirects to the newest tag's page, as GitHub does.
+    fn serve_latest(site: &MockServer, tag: &str) {
+        let page = format!("{PAGE}/tag/{tag}");
+        site.mock(|when, then| {
+            when.method(HEAD).path(format!("{PAGE}/latest"));
+            then.status(302).header("Location", site.url(&page));
+        });
+        site.mock(|when, then| {
+            when.method(HEAD).path(&page);
+            then.status(200);
+        });
+    }
+
+    /// Serves one asset of v0.2.0 the way GitHub does: a redirect to where it is stored.
+    fn serve_asset(site: &MockServer, name: &str, body: &str) {
+        let stored = format!("/storage/{name}");
+        site.mock(|when, then| {
+            when.method(GET)
+                .path(format!("{PAGE}/download/v0.2.0/{name}"));
+            then.status(302).header("Location", site.url(&stored));
+        });
+        site.mock(|when, then| {
+            when.method(GET).path(&stored);
+            then.status(200).body(body);
+        });
+    }
+
+    /// A site whose newest release is v0.2.0, with a checksum file that says `sum`.
+    fn site_with_sum(sum: &str) -> MockServer {
+        let site = MockServer::start();
+        serve_latest(&site, "v0.2.0");
+        serve_asset(&site, ASSET, "NEW");
+        serve_asset(&site, &format!("{ASSET}.sha256"), sum);
+        serve_asset(&site, &format!("{ASSET}.sig"), "SIG");
+        site
+    }
+
+    fn site() -> MockServer {
+        site_with_sum(&format!("{HASH}\n"))
+    }
+
+    fn update(site: &MockServer, fake: &Fake, exe: &Path, check: bool) -> Result<Outcome> {
+        self_update(&Releases::at(site.base_url()), fake, "0.1.0", exe, check)
+    }
+
     fn installed() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("bgsng");
         std::fs::write(&exe, "OLD").unwrap();
         (dir, exe)
+    }
+
+    #[test]
+    fn the_scratch_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new().unwrap();
+        let mode = std::fs::metadata(&scratch.0).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
@@ -442,38 +520,114 @@ mod tests {
     #[test]
     fn up_to_date_when_latest_is_not_newer() {
         let (_d, exe) = installed();
-        let fake = Fake::new("v0.1.0");
-        let out = self_update(&fake, "0.1.0", &exe, false).unwrap();
-        assert_eq!(
-            out,
-            Outcome::Current {
-                version: "0.1.0".into()
-            }
-        );
-        assert!(!fake.called("download"));
+        // Only the latest-release page is served, so a download would fail.
+        for tag in ["v0.1.0", "v0.0.9"] {
+            let site = MockServer::start();
+            serve_latest(&site, tag);
+            assert_eq!(
+                update(&site, &Fake::new("0.1.0"), &exe, false).unwrap(),
+                Outcome::Current {
+                    version: "0.1.0".into()
+                }
+            );
+        }
     }
 
     #[test]
     fn check_reports_without_downloading() {
         let (_d, exe) = installed();
-        let fake = Fake::new("v0.2.0");
-        let out = self_update(&fake, "0.1.0", &exe, true).unwrap();
+        let site = MockServer::start();
+        serve_latest(&site, "v0.2.0");
         assert_eq!(
-            out,
+            update(&site, &Fake::new("0.2.0"), &exe, true).unwrap(),
             Outcome::Available {
                 current: "0.1.0".into(),
                 latest: "0.2.0".into()
             }
         );
-        assert!(!fake.called("download"));
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "OLD");
+    }
+
+    #[test]
+    fn no_release_yet_says_so() {
+        // With no releases, GitHub redirects /releases/latest to the releases page.
+        let (_d, exe) = installed();
+        let site = MockServer::start();
+        site.mock(|when, then| {
+            when.method(HEAD).path(format!("{PAGE}/latest"));
+            then.status(302).header("Location", site.url(PAGE));
+        });
+        site.mock(|when, then| {
+            when.method(HEAD).path(PAGE);
+            then.status(200);
+        });
+        let err = update(&site, &Fake::new("0.2.0"), &exe, true).unwrap_err();
+        assert!(err.message().contains("no release"), "{err:?}");
+        assert_eq!(err.exit_code(), 1);
+    }
+
+    #[test]
+    fn a_repository_that_is_not_public_says_so() {
+        let (_d, exe) = installed();
+        let site = MockServer::start(); // answers 404 to everything
+        let err = update(&site, &Fake::new("0.2.0"), &exe, true).unwrap_err();
+        assert!(err.message().contains("404"), "{err:?}");
+        assert!(err.message().contains("private"), "{err:?}");
+        assert_eq!(err.exit_code(), 1);
+    }
+
+    #[test]
+    fn an_unreachable_site_is_a_network_error() {
+        let (_d, exe) = installed();
+        let gone = Releases::at("http://127.0.0.1:1");
+        let err = self_update(&gone, &Fake::new("0.2.0"), "0.1.0", &exe, true).unwrap_err();
+        assert_eq!(err.exit_code(), 6, "{err:?}");
+    }
+
+    #[test]
+    fn a_tag_that_is_not_a_version_is_refused() {
+        let (_d, exe) = installed();
+        let site = MockServer::start();
+        serve_latest(&site, "nightly");
+        let err = update(&site, &Fake::new("0.2.0"), &exe, false).unwrap_err();
+        assert!(err.message().contains("not a version"), "{err:?}");
+    }
+
+    #[test]
+    fn releases_come_from_github_over_https_only() {
+        let releases = Releases::github();
+        assert_eq!(releases.base, "https://github.com");
+        // The client for an https base refuses plain http, so a redirect cannot
+        // downgrade the download.
+        let plain = site();
+        let sent = releases.client().unwrap().get(plain.base_url()).send();
+        assert!(sent.is_err(), "{sent:?}");
+    }
+
+    #[test]
+    fn an_oversized_or_missing_asset_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = site();
+        let releases = Releases::at(site.base_url());
+        let to = dir.path().join("asset");
+        let err = releases.download("v0.2.0", ASSET, &to, 2).unwrap_err();
+        assert!(err.message().contains("larger than"), "{err:?}");
+        releases
+            .download("v0.2.0", ASSET, &dir.path().join("fits"), 3)
+            .unwrap();
+        let to = dir.path().join("absent");
+        let err = releases.download("v0.2.0", "absent", &to, 9).unwrap_err();
+        assert!(err.message().contains("absent"), "{err:?}");
+        assert!(err.message().contains("404"), "{err:?}");
+        assert_eq!(err.exit_code(), 1);
+        assert!(!to.exists());
     }
 
     #[test]
     fn updates_the_binary_in_place() {
         let (dir, exe) = installed();
-        let fake = Fake::new("v0.2.0");
-        let out = self_update(&fake, "0.1.0", &exe, false).unwrap();
+        let fake = Fake::new("0.2.0");
+        let out = update(&site(), &fake, &exe, false).unwrap();
         assert_eq!(
             out,
             Outcome::Updated {
@@ -494,9 +648,8 @@ mod tests {
     #[test]
     fn checksum_mismatch_refuses() {
         let (_d, exe) = installed();
-        let mut fake = Fake::new("v0.2.0");
-        fake.sha_file = "different\n".into();
-        let err = self_update(&fake, "0.1.0", &exe, false).unwrap_err();
+        let fake = Fake::new("0.2.0");
+        let err = update(&site_with_sum("different\n"), &fake, &exe, false).unwrap_err();
         assert!(err.message().contains("checksum"), "{err:?}");
         assert_eq!(err.exit_code(), 1);
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "OLD");
@@ -511,31 +664,8 @@ mod tests {
             .path()
             .join(format!(".bgsng.update-{}", std::process::id()));
         std::os::unix::fs::symlink(&victim, &staged).unwrap();
-        let _ = self_update(&Fake::new("v0.2.0"), "0.1.0", &exe, false);
+        let _ = update(&site(), &Fake::new("0.2.0"), &exe, false);
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "VICTIM");
-    }
-
-    #[test]
-    fn downloads_exactly_the_binary_its_checksum_and_signature() {
-        let (_d, exe) = installed();
-        let fake = Fake::new("v0.2.0");
-        self_update(&fake, "0.1.0", &exe, false).unwrap();
-        assert!(
-            fake.called("-p bgsng-0.2.0-macos-arm64 -p bgsng-0.2.0-macos-arm64.sha256 -p bgsng-0.2.0-macos-arm64.sig -D"),
-            "{:?}",
-            fake.calls.borrow()
-        );
-        assert!(!fake.called("ditto") && !fake.called("zipinfo"));
-    }
-
-    #[test]
-    fn a_downloaded_symlink_is_refused() {
-        let (_d, exe) = installed();
-        let mut fake = Fake::new("v0.2.0");
-        fake.download_symlink = true;
-        assert!(self_update(&fake, "0.1.0", &exe, false).is_err());
-        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "OLD");
-        assert!(!fake.called("--version"), "ran a symlink's target");
     }
 
     #[test]
@@ -544,22 +674,12 @@ mod tests {
         let exe = dir.path().join("target/release/bgsng");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, "OLD").unwrap();
-        let err = self_update(&Fake::new("v0.2.0"), "0.1.0", &exe, false).unwrap_err();
+        let err = update(&site(), &Fake::new("0.2.0"), &exe, false).unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err:?}");
         assert!(
-            self_update(&Fake::new("v0.2.0"), "0.1.0", &exe, true).is_ok(),
+            update(&site(), &Fake::new("0.2.0"), &exe, true).is_ok(),
             "--check still works"
         );
-    }
-
-    #[test]
-    fn missing_gh_says_how_to_get_it() {
-        let (_d, exe) = installed();
-        let mut fake = Fake::new("v0.2.0");
-        fake.gh_missing = true;
-        let err = self_update(&fake, "0.1.0", &exe, true).unwrap_err();
-        assert!(err.message().contains("gh"), "{err:?}");
-        assert_eq!(err.exit_code(), 2);
     }
 
     #[test]
@@ -567,9 +687,9 @@ mod tests {
         // An older bgsng published under a newer tag would roll back.
         for reported in ["0.1.0", "0.2.1", "garbage"] {
             let (_d, exe) = installed();
-            let mut fake = Fake::new("v0.2.0");
+            let mut fake = Fake::new("0.2.0");
             fake.new_version = reported.into();
-            let err = self_update(&fake, "0.1.0", &exe, false).unwrap_err();
+            let err = update(&site(), &fake, &exe, false).unwrap_err();
             assert!(err.message().contains("reports"), "{reported}: {err:?}");
             assert_eq!(std::fs::read_to_string(&exe).unwrap(), "OLD");
         }
@@ -579,8 +699,8 @@ mod tests {
     fn downloads_are_checked_by_checksum_signature_and_version() {
         // No Apple code signature is involved: an ad-hoc build updates like any other.
         let (_d, exe) = installed();
-        let fake = Fake::new("v0.2.0");
-        self_update(&fake, "0.1.0", &exe, false).unwrap();
+        let fake = Fake::new("0.2.0");
+        update(&site(), &fake, &exe, false).unwrap();
         let calls = fake.calls.borrow();
         assert!(
             calls.iter().any(|c| c.starts_with("/usr/bin/shasum")),
@@ -597,9 +717,9 @@ mod tests {
     #[test]
     fn a_bad_signature_refuses_before_running_the_download() {
         let (_d, exe) = installed();
-        let mut fake = Fake::new("v0.2.0");
+        let mut fake = Fake::new("0.2.0");
         fake.sig_valid = false;
-        let err = self_update(&fake, "0.1.0", &exe, false).unwrap_err();
+        let err = update(&site(), &fake, &exe, false).unwrap_err();
         assert!(err.message().contains("release key"), "{err:?}");
         assert_eq!(err.exit_code(), 1);
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "OLD");
@@ -609,8 +729,8 @@ mod tests {
     #[test]
     fn the_signature_is_checked_against_the_embedded_release_key() {
         let (_d, exe) = installed();
-        let fake = Fake::new("v0.2.0");
-        self_update(&fake, "0.1.0", &exe, false).unwrap();
+        let fake = Fake::new("0.2.0");
+        update(&site(), &fake, &exe, false).unwrap();
         assert_eq!(
             *fake.signers.borrow(),
             format!("bgsng-release namespaces=\"bgsng-release\" {RELEASE_KEY}\n")
@@ -668,16 +788,5 @@ mod tests {
             !check(&key("good"), "tampered", "tampered.sig"),
             "another namespace"
         );
-    }
-
-    #[test]
-    fn the_trust_file_is_not_written_where_the_download_can_reach() {
-        let (dir, exe) = installed();
-        let victim = dir.path().join("victim");
-        std::fs::write(&victim, "VICTIM").unwrap();
-        let mut fake = Fake::new("v0.2.0");
-        fake.plant_signers = Some(victim.clone());
-        let _ = self_update(&fake, "0.1.0", &exe, false);
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "VICTIM");
     }
 }

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use crate::spec::{Method, Operation, Registry};
+use crate::spec::{Method, Operation, ParamIn, Registry};
 
 /// Destructive operations whose method is not DELETE or PUT, or that the design
 /// names explicitly. A test checks each id still exists in the spec.
@@ -36,8 +36,6 @@ pub fn body_destroys(body: Option<&Value>) -> bool {
         .is_some_and(|o| DESTRUCTIVE_ERROR_OPS.contains(&o))
 }
 
-/// DELETE removes and PUT replaces the whole resource (assignment rules, grouping
-/// rulesets, SCIM users), so both always ask first.
 /// True when the URL's query asks for a destructive error operation. Bugsnag may read
 /// `operation` from the query as well as the body, so a delete must not hide there.
 pub fn query_destroys(url: &str) -> bool {
@@ -46,6 +44,28 @@ pub fn query_destroys(url: &str) -> bool {
             k.trim_end_matches("[]") == "operation" && DESTRUCTIVE_ERROR_OPS.contains(&v.as_ref())
         })
     })
+}
+
+/// True when a write carries a query parameter the spec does not list for it. Servers
+/// read odd spellings (`[operation]`, `a=1;operation=delete`) as `operation`, so rather
+/// than chase each one, anything unlisted asks first.
+pub fn unlisted_query(op: &Operation, url: &str) -> bool {
+    if op.method == Method::Get {
+        return false;
+    }
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    query
+        .split(['&', ';'])
+        .filter(|p| !p.is_empty())
+        .any(|pair| {
+            let key = percent_decoded(pair.split('=').next().unwrap_or(""));
+            let name = key.split('[').next().unwrap_or("");
+            !op.params
+                .iter()
+                .any(|p| p.location == ParamIn::Query && p.name == name)
+        })
 }
 
 /// `%XX` escapes decoded, for checking what a segment means to the server.
@@ -118,6 +138,8 @@ pub fn normalise_raw_path(raw: &str) -> Result<String> {
     Ok(out)
 }
 
+/// DELETE removes and PUT replaces the whole resource (assignment rules, grouping
+/// rulesets, SCIM users), so both always ask first.
 pub fn method_destroys(method: Method) -> bool {
     matches!(method, Method::Delete | Method::Put)
 }

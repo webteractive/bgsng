@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::credentials::{FileStore, MemoryStore, SecretStore};
 use crate::safety::{Confirmer, FakeConfirmer, TerminalConfirmer};
-use crate::update::{Output, Runner, SystemRunner};
+use crate::update::{Output, Releases, Runner, SystemRunner};
 
 /// Everything a command touches outside its own arguments. main.rs builds the real
 /// one; tests build one with captured output and no access to the real machine.
@@ -19,8 +19,10 @@ pub struct Ctx {
     pub confirmer: Box<dyn Confirmer>,
     /// The terminal's width when stdout is one; read once at startup.
     pub term_width: Option<usize>,
-    /// Runs gh and friends for self-update.
+    /// Runs the programs self-update verifies a download with.
     pub runner: Box<dyn Runner>,
+    /// Where self-update looks for releases.
+    pub releases: Releases,
 }
 
 /// The test runner: every program is missing, so nothing outside the test runs.
@@ -50,6 +52,7 @@ impl Ctx {
             confirmer: Box::new(TerminalConfirmer),
             term_width: stdout_width(),
             runner: Box::new(SystemRunner),
+            releases: Releases::github(),
         }
     }
 
@@ -67,6 +70,8 @@ impl Ctx {
             confirmer: Box::new(FakeConfirmer::new(None)),
             term_width: None,
             runner: Box::new(NoPrograms),
+            // Nothing listens on port 1, so no test reaches GitHub by accident.
+            releases: Releases::at("http://127.0.0.1:1"),
         };
         (ctx, cap)
     }

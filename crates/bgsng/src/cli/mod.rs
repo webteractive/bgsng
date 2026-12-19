@@ -68,18 +68,21 @@ pub struct GlobalOpts {
     pub base_url: String,
 }
 
+/// The usage error `--show-secrets` exits 2 with when no person is at the terminal.
+fn secrets_refused(why: &str) -> Error {
+    Error::Usage(format!(
+        "--show-secrets works only for a person typing at a terminal ({why}). \
+         When an agent, script or MCP client drives bgsng, API keys, tokens and passwords always print as [redacted]"
+    ))
+}
+
 /// `--show-secrets` also refuses when an agent program is anywhere above bgsng in the
 /// process tree, which clearing the agent variables and faking a terminal do not hide.
 /// `/bin/ps` is named by path so nothing earlier on PATH can answer for it, `-ww` keeps
 /// it from cutting the args column to a terminal width, and a table that cannot be read
 /// or walked refuses too.
 fn refuse_if_agent_above(ctx: &Ctx) -> Result<()> {
-    let refuse = |why: String| {
-        Err(Error::Usage(format!(
-            "--show-secrets works only for a person typing at a terminal ({why}). \
-             When an agent, script or MCP client drives bgsng, API keys, tokens and passwords always print as [redacted]"
-        )))
-    };
+    let refuse = |why: String| Err(secrets_refused(&why));
     let table = match ctx
         .runner
         .run("/bin/ps", &["-ww", "-A", "-o", "pid=,ppid=,args="])
@@ -118,10 +121,7 @@ impl GlobalOpts {
                 Some(var) => format!("{var} is set"),
                 None => "stdin is not a terminal".to_string(),
             };
-            return Err(Error::Usage(format!(
-                "--show-secrets works only for a person typing at a terminal ({why}). \
-                 When an agent, script or MCP client drives bgsng, API keys, tokens and passwords always print as [redacted]"
-            )));
+            return Err(secrets_refused(&why));
         }
         if flag("show-secrets") {
             refuse_if_agent_above(ctx)?;

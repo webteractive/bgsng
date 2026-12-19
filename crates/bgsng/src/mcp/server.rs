@@ -29,7 +29,8 @@ pub const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-2
 const INSTRUCTIONS: &str = "Every tool is a bgsng CLI command (`bgsng auth login` is auth_login, \
 `bgsng errors list` is errors_list) and returns the JSON `bgsng --json` prints. Run `ops` to map \
 Bugsnag API operations to tools. Project and organization arguments accept a name or slug and \
-default to the configured ones. Destructive tools ask the user to confirm before anything is sent.";
+default to the configured ones. Destructive tools ask the user to confirm before anything is sent. \
+API keys, tokens and passwords in results read [redacted]; the user can see them in the Bugsnag dashboard.";
 
 /// Both directions of the stdio transport, shared between the serving loop and a
 /// confirmer that has to ask the client a question mid-call.
@@ -290,6 +291,7 @@ fn run_captured(
     let saved_in = std::mem::replace(&mut ctx.stdin, Box::new(std::io::empty()));
     let saved_conf = std::mem::replace(&mut ctx.confirmer, confirmer);
     let saved_width = ctx.term_width.take();
+    let saved_secrets = std::mem::replace(&mut ctx.secrets_allowed, false);
     let code = match ask.map(|what| safety::guard(ctx, what, false)) {
         Some(Err(e)) => {
             let _ = writeln!(ctx.err, "{}", e.to_json());
@@ -302,6 +304,7 @@ fn run_captured(
     ctx.stdin = saved_in;
     ctx.confirmer = saved_conf;
     ctx.term_width = saved_width;
+    ctx.secrets_allowed = saved_secrets;
     let text = |b: &SharedBuf| String::from_utf8_lossy(&b.0.lock().unwrap()).into_owned();
     (code, text(&out), text(&err))
 }

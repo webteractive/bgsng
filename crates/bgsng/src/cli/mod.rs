@@ -64,7 +64,30 @@ pub struct GlobalOpts {
     pub dry_run: bool,
     pub yes: bool,
     pub verbose: bool,
+    pub show_secrets: bool,
     pub base_url: String,
+}
+
+/// `--show-secrets` also refuses when an agent program is anywhere above bgsng in the
+/// process tree, which clearing the agent variables and faking a terminal do not hide.
+/// `/bin/ps` is named by path so nothing earlier on PATH can answer for it, and a table
+/// that cannot be read or walked refuses too.
+fn refuse_if_agent_above(ctx: &Ctx) -> Result<()> {
+    let refuse = |why: String| {
+        Err(Error::Usage(format!(
+            "--show-secrets works only for a person typing at a terminal ({why}). \
+             When an agent, script or MCP client drives bgsng, API keys, tokens and passwords always print as [redacted]"
+        )))
+    };
+    let table = match ctx.runner.run("/bin/ps", &["-A", "-o", "pid=,ppid=,args="]) {
+        Ok(out) if out.ok => out.stdout,
+        _ => return refuse("could not read the process table to check for an agent".into()),
+    };
+    match crate::ctx::agent_ancestor(&table, ctx.pid) {
+        Ok(None) => Ok(()),
+        Ok(Some(agent)) => refuse(format!("{agent} is running bgsng")),
+        Err(e) => refuse(format!("could not check the process tree: {e}")),
+    }
 }
 
 impl GlobalOpts {
@@ -86,6 +109,19 @@ impl GlobalOpts {
             .or(config.base_url)
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
         check_base_url(&base_url)?;
+        if flag("show-secrets") && !ctx.secrets_allowed {
+            let why = match crate::ctx::agent_var(&ctx.env) {
+                Some(var) => format!("{var} is set"),
+                None => "stdin is not a terminal".to_string(),
+            };
+            return Err(Error::Usage(format!(
+                "--show-secrets works only for a person typing at a terminal ({why}). \
+                 When an agent, script or MCP client drives bgsng, API keys, tokens and passwords always print as [redacted]"
+            )));
+        }
+        if flag("show-secrets") {
+            refuse_if_agent_above(ctx)?;
+        }
         Ok(GlobalOpts {
             json: flag("json"),
             all: flag("all"),
@@ -98,6 +134,7 @@ impl GlobalOpts {
             dry_run: flag("dry-run"),
             yes: flag("yes"),
             verbose: flag("verbose"),
+            show_secrets: flag("show-secrets"),
             base_url,
         })
     }
@@ -143,6 +180,10 @@ fn global_args() -> Vec<Arg> {
         flag("dry-run", "Print the request instead of sending it"),
         flag("yes", "Skip the confirmation a destructive call asks for").short('y'),
         flag("verbose", "Print paging details to stderr"),
+        flag(
+            "show-secrets",
+            "Print API keys, tokens, passwords and auth headers in responses instead of [redacted]",
+        ),
         Arg::new("base-url")
             .long("base-url")
             .value_name("URL")
@@ -213,10 +254,16 @@ pub fn show(
     if g.verbose {
         let _ = writeln!(ctx.err, "{}", verbose_line(resp));
     }
+    let mut shown = resp.clone();
+    if !g.show_secrets
+        && let Some(body) = shown.body.as_mut()
+    {
+        render::redact_secrets(body);
+    }
     let text = if g.json {
-        render::render_json(resp)
+        render::render_json(&shown)
     } else {
-        render::render_human(op_id, resp, width(ctx))
+        render::render_human(op_id, &shown, width(ctx))
     };
     emit(ctx, &text)
 }

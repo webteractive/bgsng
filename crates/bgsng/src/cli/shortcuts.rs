@@ -340,14 +340,18 @@ fn show_error(ctx: &mut Ctx, m: &ArgMatches, g: &GlobalOpts) -> Result<i32> {
     let (token, _) = auth::resolve_token(ctx)?;
     let client = Client::new(token);
     let one = PageOpts::default();
-    let error = client
+    let mut error = client
         .send(&error_req, &one, Some(&view.id))?
         .body
         .unwrap_or(Value::Null);
-    let event = client
+    let mut event = client
         .send(&latest_req, &one, Some(&latest.id))?
         .body
         .unwrap_or(Value::Null);
+    if !g.show_secrets {
+        render::redact_secrets(&mut error);
+        render::redact_secrets(&mut event);
+    }
     if g.json {
         let body = json!({"error": error, "latest_event": event});
         return emit(

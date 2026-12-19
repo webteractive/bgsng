@@ -7,6 +7,24 @@ use crate::client::Response;
 pub const AGENT_HINT: &str = "For agents and scripts: add --json.";
 pub const EMPTY_HINT: &str = "No results. Try widening the filters, or check --project.";
 pub const MORE_HINT: &str = "More results: rerun with --all or --limit <n>.";
+pub const REDACTED: &str = "[redacted]";
+/// Field names that hold a credential: project and organization API keys, regenerated
+/// auth tokens, integration passwords, and the request headers apps send with events.
+/// Matched at the end of the name, ignoring case, with `-` read as `_`, so
+/// `upload_api_key`, `auth_token` and `X-Api-Key` match while `integration_key` and
+/// `password_updated_on` do not.
+const SECRET_NAME_ENDINGS: &[&str] = &[
+    "api_key",
+    "apikey",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "private_key",
+    "privatekey",
+    "authorization",
+    "cookie",
+];
 const MAX_COLUMNS: usize = 7;
 const MAX_CELL: usize = 60;
 
@@ -105,6 +123,39 @@ pub fn render_json(resp: &Response) -> String {
     match &resp.body {
         None => String::new(),
         Some(v) => format!("{}\n", serde_json::to_string_pretty(v).unwrap_or_default()),
+    }
+}
+
+/// True when a field with this name holds a credential.
+pub fn is_secret_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace('-', "_");
+    SECRET_NAME_ENDINGS.iter().any(|end| name.ends_with(end))
+}
+
+/// Replaces every credential in a response, at any depth, with `[redacted]`. A secret
+/// field's text, number or list of those goes; `null`, `""`, booleans and nested
+/// objects stay, and objects are searched further.
+pub fn redact_secrets(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for (name, value) in map.iter_mut() {
+                let scalar = |x: &Value| matches!(x, Value::String(_) | Value::Number(_));
+                let hide = is_secret_name(name)
+                    && match value {
+                        Value::String(s) => !s.is_empty(),
+                        Value::Number(_) => true,
+                        Value::Array(items) => !items.is_empty() && items.iter().all(scalar),
+                        _ => false,
+                    };
+                if hide {
+                    *value = Value::String(REDACTED.into());
+                } else {
+                    redact_secrets(value);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_secrets),
+        _ => {}
     }
 }
 
@@ -339,6 +390,56 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("\\u{200e}"), "{out}");
+    }
+
+    #[test]
+    fn secret_names() {
+        for yes in [
+            "api_key",
+            "upload_api_key",
+            "auth_token",
+            "token",
+            "Authorization",
+            "Cookie",
+            "set-cookie",
+            "X-Api-Key",
+            "stripe_secret",
+            "Password",
+            "apiKey",
+            "private_key",
+        ] {
+            assert!(is_secret_name(yes), "{yes}");
+        }
+        for no in [
+            "id",
+            "key",
+            "integration_key",
+            "project_key",
+            "metadata_key",
+            "password_updated_on",
+            "tokens_count",
+            "slug",
+        ] {
+            assert!(!is_secret_name(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn redaction_reaches_every_depth_and_keeps_shape() {
+        let mut v = json!([{
+            "api_key": "k1", "port": 1, "must_use_upload_api_key": true, "token": null,
+            "password": "", "headers": {"Authorization": "Bearer x", "Cookie": ["a", "b"]},
+            "auth": {"token": 42}, "events": [{"meta": {"client_secret": "s"}}]
+        }]);
+        redact_secrets(&mut v);
+        assert_eq!(
+            v,
+            json!([{
+                "api_key": REDACTED, "port": 1, "must_use_upload_api_key": true, "token": null,
+                "password": "", "headers": {"Authorization": REDACTED, "Cookie": REDACTED},
+                "auth": {"token": REDACTED}, "events": [{"meta": {"client_secret": REDACTED}}]
+            }])
+        );
     }
 
     #[test]

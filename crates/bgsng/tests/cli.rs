@@ -1241,3 +1241,252 @@ fn a_dry_run_write_accepts_a_project_name_with_a_slash() {
     assert_eq!(run_with(&mut ctx, &args), 0, "{}", cap.stderr());
     assert!(cap.stdout().contains("team%2Fapp"), "{}", cap.stdout());
 }
+
+// ---- Secrets in responses ----
+
+const ORG: &str = "222222222222222222222222";
+// Made-up values shaped like Bugsnag's keys and tokens.
+const PROJECT_KEY: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+const UPLOAD_KEY: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+const SECRETS: [&str; 6] = [
+    PROJECT_KEY,
+    UPLOAD_KEY,
+    "Bearer abc.def.ghi",
+    "sid=s3ss10n",
+    "sk_live_made_up",
+    "hunter2",
+];
+
+fn projects_with_keys(server: &MockServer) -> httpmock::Mock<'_> {
+    server.mock(|when, then| {
+        when.method(GET)
+            .path(format!("/organizations/{ORG}/projects"));
+        then.status(200).json_body(json!([{
+            "id": PROJ, "name": "Shop", "slug": "shop",
+            "api_key": PROJECT_KEY, "upload_api_key": UPLOAD_KEY,
+            "must_use_upload_api_key": true, "integration_key": "jira",
+            "password_updated_on": "2026-01-01"
+        }]));
+    })
+}
+
+fn assert_no_secrets(out: &str) {
+    for s in SECRETS {
+        assert!(!out.contains(s), "{s:?} printed in {out}");
+    }
+}
+
+#[test]
+fn project_keys_are_redacted_in_json_and_tables() {
+    let server = MockServer::start();
+    let m = projects_with_keys(&server);
+    let list = ["bgsng", "projects", "list", "--organization-id", ORG];
+    let (code, out, err) = run_api(&server, &[&list[..], &["--json"]].concat());
+    assert_eq!(code, 0, "{err}");
+    assert_no_secrets(&out);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v[0]["api_key"], "[redacted]");
+    assert_eq!(v[0]["upload_api_key"], "[redacted]");
+    // Not secrets: a flag, an integration's name, a date.
+    assert_eq!(v[0]["must_use_upload_api_key"], true);
+    assert_eq!(v[0]["integration_key"], "jira");
+    assert_eq!(v[0]["password_updated_on"], "2026-01-01");
+    assert_eq!(v[0]["slug"], "shop");
+
+    let (code, out, err) = run_api(&server, &list);
+    assert_eq!(code, 0, "{err}");
+    assert_no_secrets(&out);
+    let (code, out, err) = run_api(
+        &server,
+        &[
+            "bgsng",
+            "api",
+            "GET",
+            &format!("/organizations/{ORG}/projects"),
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_no_secrets(&out);
+    assert!(out.contains("[redacted]"), "{out}");
+    m.assert_calls(3);
+}
+
+/// Answers `/bin/ps` with a fixed process table, or fails when there is none.
+struct Ps(Option<String>);
+
+impl bgsng::update::Runner for Ps {
+    fn run(&self, program: &str, args: &[&str]) -> std::io::Result<bgsng::update::Output> {
+        assert_eq!(
+            (program, args),
+            ("/bin/ps", &["-A", "-o", "pid=,ppid=,args="][..])
+        );
+        match &self.0 {
+            Some(t) => Ok(bgsng::update::Output {
+                ok: true,
+                stdout: t.clone(),
+                stderr: String::new(),
+            }),
+            None => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+}
+
+/// A person's terminal: bgsng (pid 700) under a login shell, no agent above it.
+const PERSON_PS: &str = "  1 0 /sbin/launchd\n  500 1 /Applications/Ghostty.app/Contents/MacOS/ghostty\n  600 500 -zsh\n  700 600 bgsng\n";
+
+fn run_api_ps(server: &MockServer, args: &[&str], ps: Option<&str>) -> (i32, String, String) {
+    let (mut ctx, cap) = Ctx::for_test();
+    ctx.env.insert("BGSNG_TOKEN".into(), TOKEN.into());
+    ctx.secrets_allowed = true;
+    ctx.pid = 700;
+    ctx.runner = Box::new(Ps(ps.map(String::from)));
+    let base = server.base_url();
+    let mut full: Vec<&str> = args.to_vec();
+    full.extend(["--base-url", base.as_str()]);
+    let code = run_with(&mut ctx, &full);
+    (code, cap.stdout(), cap.stderr())
+}
+
+#[test]
+fn show_secrets_is_refused_when_an_agent_started_the_shell() {
+    let server = MockServer::start();
+    let m = projects_with_keys(&server);
+    let args = [
+        "bgsng",
+        "projects",
+        "list",
+        "--organization-id",
+        ORG,
+        "--show-secrets",
+    ];
+    let agent = "  1 0 launchd\n  9038 1 claude\n  650 9038 script -q /dev/null env -u CLAUDECODE bgsng\n  700 650 bgsng\n";
+    let (code, out, err) = run_api_ps(&server, &args, Some(agent));
+    assert_eq!(code, 2, "{err}");
+    assert_no_secrets(&out);
+    assert!(err.contains("claude"), "{err}");
+    let (code, out, err) = run_api_ps(&server, &args, None);
+    assert_eq!(code, 2, "an unreadable process table must refuse: {err}");
+    assert_no_secrets(&out);
+    m.assert_calls(0);
+}
+
+/// Like run_api, but as a person at a terminal: no agent variables, no agent above.
+fn run_api_person(server: &MockServer, args: &[&str]) -> (i32, String, String) {
+    let (mut ctx, cap) = Ctx::for_test();
+    ctx.env.insert("BGSNG_TOKEN".into(), TOKEN.into());
+    ctx.secrets_allowed = true;
+    ctx.pid = 700;
+    ctx.runner = Box::new(Ps(Some(PERSON_PS.into())));
+    let base = server.base_url();
+    let mut full: Vec<&str> = args.to_vec();
+    full.extend(["--base-url", base.as_str()]);
+    let code = run_with(&mut ctx, &full);
+    (code, cap.stdout(), cap.stderr())
+}
+
+#[test]
+fn show_secrets_is_refused_without_a_person_at_a_terminal() {
+    let server = MockServer::start();
+    let m = projects_with_keys(&server);
+    for args in [
+        &[
+            "bgsng",
+            "projects",
+            "list",
+            "--organization-id",
+            ORG,
+            "--show-secrets",
+        ][..],
+        &["bgsng", "--show-secrets", "error", "e1", "--project", PROJ],
+        &[
+            "bgsng",
+            "api",
+            "GET",
+            "/user/organizations",
+            "--show-secrets",
+        ],
+    ] {
+        let (code, out, err) = run_api(&server, args);
+        assert_eq!(code, 2, "{args:?}: {err}");
+        assert_no_secrets(&out);
+        assert!(
+            err.contains("--show-secrets") && err.contains("agent"),
+            "{err}"
+        );
+    }
+    m.assert_calls(0);
+}
+
+#[test]
+fn show_secrets_prints_them_for_a_person_at_a_terminal() {
+    let server = MockServer::start();
+    projects_with_keys(&server);
+    let (code, out, err) = run_api_person(
+        &server,
+        &[
+            "bgsng",
+            "projects",
+            "list",
+            "--organization-id",
+            ORG,
+            "--json",
+            "--show-secrets",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(PROJECT_KEY) && out.contains(UPLOAD_KEY),
+        "{out}"
+    );
+}
+
+#[test]
+fn credentials_in_event_metadata_are_redacted() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET).path(format!("/projects/{PROJ}/errors/e1"));
+        then.status(200)
+            .json_body(json!({"id": "e1", "error_class": "TypeError", "status": "open"}));
+    });
+    server.mock(|when, then| {
+        when.method(GET).path("/errors/e1/latest_event");
+        then.status(200).json_body(json!({"id": "ev1",
+            "request": {"headers": {"Authorization": "Bearer abc.def.ghi", "Cookie": "sid=s3ss10n", "Accept": "text/html"}},
+            "metaData": {"app": {"stripe-secret": "sk_live_made_up"}, "form": {"Password": "hunter2"}}}));
+    });
+    for json in [true, false] {
+        let mut args = vec!["bgsng", "error", "e1", "--project", PROJ];
+        if json {
+            args.push("--json");
+        }
+        let (code, out, err) = run_api(&server, &args);
+        assert_eq!(code, 0, "{err}");
+        assert_no_secrets(&out);
+        if json {
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(
+                v["latest_event"]["request"]["headers"]["Accept"],
+                "text/html"
+            );
+            assert_eq!(
+                v["latest_event"]["request"]["headers"]["Authorization"],
+                "[redacted]"
+            );
+        }
+    }
+    let (code, out, _) = run_api_person(
+        &server,
+        &[
+            "bgsng",
+            "error",
+            "e1",
+            "--project",
+            PROJ,
+            "--json",
+            "--show-secrets",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(out.contains("hunter2"), "{out}");
+}

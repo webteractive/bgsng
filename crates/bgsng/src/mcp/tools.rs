@@ -13,8 +13,9 @@ use crate::spec::{Method, Registry};
 /// Commands that are not tools: clap's help, and the server itself.
 pub const EXCLUDED_COMMANDS: &[&str] = &["help", "mcp"];
 /// Args no tool exposes. `json` is always on; `yes` and `base-url` would let a caller
-/// skip confirmation or send the token elsewhere.
-pub const EXCLUDED_ARGS: &[&str] = &["json", "yes", "base-url", "help", "version"];
+/// skip confirmation or send the token elsewhere, and `show-secrets` would put API keys
+/// and tokens into the transcript.
+pub const EXCLUDED_ARGS: &[&str] = &["json", "yes", "base-url", "show-secrets", "help", "version"];
 
 /// One CLI command served as a tool.
 #[derive(Debug, Clone)]
@@ -409,7 +410,7 @@ mod tests {
         for t in catalogue() {
             let schema = input_schema(&t);
             let props = schema["properties"].as_object().unwrap();
-            for name in ["json", "yes", "base_url", "help", "version"] {
+            for name in ["json", "yes", "base_url", "show_secrets", "help", "version"] {
                 assert!(!props.contains_key(name), "{} exposes {name}", t.name);
             }
         }

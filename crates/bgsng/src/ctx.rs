@@ -23,6 +23,97 @@ pub struct Ctx {
     pub runner: Box<dyn Runner>,
     /// Where self-update looks for releases.
     pub releases: Releases,
+    /// Whether `--show-secrets` may print secrets: only for a person at a terminal.
+    pub secrets_allowed: bool,
+    /// This process's id, the start of the walk up the process tree.
+    pub pid: u32,
+}
+
+/// Variables agent tools set in the shells they run commands in. Seeing any of them
+/// means an agent is driving, even at a terminal. A best-effort list: the terminal
+/// check below does not depend on it.
+pub const AGENT_VARS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "AI_AGENT",
+    "CODEX_SANDBOX",
+    "GEMINI_CLI",
+    "CURSOR_AGENT",
+    "OPENCODE",
+];
+
+/// The first agent variable that is set, if any.
+pub fn agent_var(env: &HashMap<String, String>) -> Option<&'static str> {
+    AGENT_VARS
+        .iter()
+        .copied()
+        .find(|v| env.get(*v).is_some_and(|x| !x.is_empty()))
+}
+
+/// Secrets may be shown only to a person typing at a terminal: stdin is a terminal and
+/// no agent variable is set. Agents, scripts, cron jobs and MCP clients never qualify.
+pub fn secrets_allowed(env: &HashMap<String, String>, stdin_is_terminal: bool) -> bool {
+    stdin_is_terminal && agent_var(env).is_none()
+}
+
+/// Agent programs. A command any of them started, however many shells, `script`s or
+/// `env -u`s in between, has it as an ancestor.
+pub const AGENT_PROGRAMS: &[&str] = &["claude", "codex", "gemini", "cursor-agent", "opencode"];
+/// Interpreters whose script is the real program (`node /opt/homebrew/bin/gemini`).
+const INTERPRETERS: &[&str] = &["node", "bun", "deno", "python", "python3"];
+
+/// The program a `ps` args column runs: the first word's file name, or, after an
+/// interpreter, its script's. Lowercase, and without a login shell's leading `-`.
+fn program_of(args: &str) -> Option<String> {
+    let base = |w: &str| {
+        w.trim_start_matches('-')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    let mut words = args.split_whitespace();
+    let first = base(words.next()?);
+    if INTERPRETERS.contains(&first.as_str()) {
+        return words.find(|w| !w.starts_with('-')).map(base);
+    }
+    Some(first)
+}
+
+/// Walks up from `me` through a `ps -A -o pid=,ppid=,args=` table and names the first
+/// agent program above it. Fails closed: a table without `me`, a missing parent or a
+/// cycle is an error, never "no agent".
+pub fn agent_ancestor(table: &str, me: u32) -> Result<Option<String>, String> {
+    let mut procs = HashMap::new();
+    for line in table.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid), Some(ppid)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
+            continue;
+        };
+        procs.insert(pid, (ppid, parts.collect::<Vec<_>>().join(" ")));
+    }
+    let Some(mut cur) = procs.get(&me).map(|(ppid, _)| *ppid) else {
+        return Err("bgsng is not in the process table".into());
+    };
+    let mut seen = std::collections::HashSet::new();
+    while cur > 1 {
+        if !seen.insert(cur) {
+            return Err("the process table has a cycle".into());
+        }
+        let Some((ppid, args)) = procs.get(&cur) else {
+            return Err(format!("process {cur} is not in the process table"));
+        };
+        if let Some(program) = program_of(args)
+            && AGENT_PROGRAMS.contains(&program.as_str())
+        {
+            return Ok(Some(program));
+        }
+        cur = *ppid;
+    }
+    Ok(None)
 }
 
 /// The test runner: every program is missing, so nothing outside the test runs.
@@ -42,6 +133,10 @@ impl Ctx {
             .map(PathBuf::from)
             .unwrap_or_else(|| default_config_path(&env));
         let store = FileStore::new(credentials_dir(&env));
+        let secrets_allowed = {
+            use std::io::IsTerminal;
+            secrets_allowed(&env, std::io::stdin().is_terminal())
+        };
         Ctx {
             env,
             config_path,
@@ -53,6 +148,8 @@ impl Ctx {
             term_width: stdout_width(),
             runner: Box::new(SystemRunner),
             releases: Releases::github(),
+            secrets_allowed,
+            pid: std::process::id(),
         }
     }
 
@@ -72,6 +169,8 @@ impl Ctx {
             runner: Box::new(NoPrograms),
             // Nothing listens on port 1, so no test reaches GitHub by accident.
             releases: Releases::at("http://127.0.0.1:1"),
+            secrets_allowed: false,
+            pid: 0,
         };
         (ctx, cap)
     }
@@ -160,6 +259,106 @@ mod tests {
         assert_eq!(
             credentials_dir(&env),
             PathBuf::from("/Users/me/.config/bgsng")
+        );
+    }
+}
+
+#[cfg(test)]
+mod secrets_tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn only_a_person_at_a_terminal_may_see_secrets() {
+        assert!(secrets_allowed(&env(&[("TERM", "xterm")]), true));
+        assert!(!secrets_allowed(&env(&[]), false), "no terminal");
+        for var in AGENT_VARS {
+            assert!(!secrets_allowed(&env(&[(var, "1")]), true), "{var}");
+        }
+        assert!(
+            secrets_allowed(&env(&[("CLAUDECODE", "")]), true),
+            "empty means unset"
+        );
+        assert_eq!(agent_var(&env(&[("AI_AGENT", "x")])), Some("AI_AGENT"));
+    }
+}
+
+#[cfg(test)]
+mod ancestry_tests {
+    use super::*;
+
+    // pid ppid args, as `ps -A -o pid=,ppid=,args=` prints them.
+    const PERSON: &str = "    1     0 /sbin/launchd
+  500     1 /Applications/Ghostty.app/Contents/MacOS/ghostty
+  600   500 -zsh
+  700   600 bgsng projects list --show-secrets
+";
+
+    #[test]
+    fn a_person_s_shell_has_no_agent_above_it() {
+        assert_eq!(agent_ancestor(PERSON, 700), Ok(None));
+    }
+
+    #[test]
+    fn an_agent_anywhere_above_is_found_through_wrappers() {
+        let table = "    1     0 /sbin/launchd
+  9037     1 /Users/me/.zetty/zmx/1.0.2/zmx
+  9038  9037 claude --resume
+  55633  9038 /bin/zsh -c env -u CLAUDECODE script -q /dev/null bgsng
+  55700 55633 script -q /dev/null env -u CLAUDECODE bgsng
+  55701 55700 env -u CLAUDECODE bgsng projects list --show-secrets
+  55702 55701 bgsng projects list --show-secrets
+";
+        assert_eq!(agent_ancestor(table, 55702), Ok(Some("claude".into())));
+    }
+
+    #[test]
+    fn script_agents_are_found_behind_their_interpreter() {
+        for (args, agent) in [
+            ("node /opt/homebrew/bin/gemini", "gemini"),
+            (
+                "/usr/local/bin/node --no-warnings /Users/me/.npm/bin/codex",
+                "codex",
+            ),
+            ("bun /Users/me/.opencode/bin/opencode run", "opencode"),
+            (
+                "/Applications/Cursor.app/Contents/Resources/cursor-agent",
+                "cursor-agent",
+            ),
+            ("/Users/me/.local/bin/Claude", "claude"),
+        ] {
+            let table = format!("    1     0 launchd\n   10     1 {args}\n   11    10 bgsng\n");
+            assert_eq!(agent_ancestor(&table, 11), Ok(Some(agent.into())), "{args}");
+        }
+    }
+
+    #[test]
+    fn look_alikes_are_not_agents() {
+        for args in [
+            "node /srv/claude-tools/server.js",
+            "vim claude.md",
+            "-zsh",
+            "claudette",
+        ] {
+            let table = format!("    1     0 launchd\n   10     1 {args}\n   11    10 bgsng\n");
+            assert_eq!(agent_ancestor(&table, 11), Ok(None), "{args}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_or_looping_table_fails_closed() {
+        assert!(agent_ancestor("", 700).is_err(), "own pid missing");
+        assert!(agent_ancestor("garbage", 700).is_err());
+        let looped = "  10    11 sh\n  11    10 sh\n  12    10 bgsng\n";
+        assert!(
+            agent_ancestor(looped, 12).is_err(),
+            "a cycle never reaches pid 1"
         );
     }
 }

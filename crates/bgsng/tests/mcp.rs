@@ -881,3 +881,98 @@ fn encoded_dot_segments_cannot_disguise_a_raw_path() {
     assert!(is_error, "{text}");
     m.assert_calls(0);
 }
+
+#[test]
+fn project_keys_never_in_results_and_cannot_be_revealed() {
+    let key = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    let org = "222222222222222222222222";
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET)
+            .path(format!("/organizations/{org}/projects"));
+        then.status(200)
+            .json_body(json!([{"id": "p1", "slug": "shop", "api_key": key}]));
+    });
+    let msgs = api_session(
+        &server,
+        &[
+            init(),
+            call(1, "projects_list", json!({"organization_id": org})),
+            call(
+                2,
+                "projects_list",
+                json!({"organization_id": org, "show_secrets": true}),
+            ),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        ],
+    );
+    let (text, is_error) = result_text(&msgs, 1);
+    assert!(!is_error, "{text}");
+    assert!(!text.contains(key) && text.contains("[redacted]"), "{text}");
+    let all = serde_json::to_string(&msgs).unwrap();
+    assert!(!all.contains(key), "the key reached the client: {all}");
+    let tools = response(&msgs, 3)["result"]["tools"].as_array().unwrap();
+    for t in tools {
+        assert!(
+            t["inputSchema"]["properties"].get("show_secrets").is_none(),
+            "{} offers show_secrets",
+            t["name"]
+        );
+    }
+}
+
+#[test]
+fn results_hide_secrets_even_when_the_server_runs_at_a_terminal() {
+    let key = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    let org = "222222222222222222222222";
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET)
+            .path(format!("/organizations/{org}/projects"));
+        then.status(200)
+            .json_body(json!([{"id": "p1", "slug": "shop", "api_key": key}]));
+    });
+    let base = server.base_url();
+    let msgs = session(
+        &["--base-url", &base],
+        &[
+            init(),
+            call(1, "projects_list", json!({"organization_id": org})),
+        ],
+        |ctx| {
+            ctx.env.insert("BGSNG_TOKEN".into(), TOKEN.into());
+            ctx.secrets_allowed = true;
+        },
+    );
+    let (text, _) = result_text(&msgs, 1);
+    assert!(!text.contains(key) && text.contains("[redacted]"), "{text}");
+}
+
+/// Answers `/bin/ps` with a person's terminal: no agent above bgsng (pid 700).
+struct PersonPs;
+
+impl bgsng::update::Runner for PersonPs {
+    fn run(&self, _: &str, _: &[&str]) -> std::io::Result<bgsng::update::Output> {
+        Ok(bgsng::update::Output {
+            ok: true,
+            stdout: "  1 0 launchd\n  600 1 -zsh\n  700 600 bgsng\n".into(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn server_refuses_show_secrets_even_for_a_person() {
+    let (code, msgs, cap) = session_raw(&["--show-secrets"], String::new(), |ctx| {
+        ctx.secrets_allowed = true;
+        ctx.pid = 700;
+        ctx.runner = Box::new(PersonPs);
+    });
+    assert_eq!(code, 2, "{}", cap.stderr());
+    assert!(msgs.is_empty());
+    assert!(
+        cap.stderr().contains("not available for bgsng mcp"),
+        "{}",
+        cap.stderr()
+    );
+}

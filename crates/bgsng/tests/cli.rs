@@ -29,8 +29,9 @@ fn run_api(server: &MockServer, args: &[&str]) -> (i32, String, String) {
 }
 
 fn is_version_line(s: &str) -> bool {
-    // bgsng 0.1.0 (<sha>, YYYY-MM-DD)\n
-    let Some(rest) = s.strip_prefix("bgsng 0.1.0 (") else {
+    // bgsng <version> (<sha>, YYYY-MM-DD)\n
+    let prefix = format!("bgsng {} (", env!("CARGO_PKG_VERSION"));
+    let Some(rest) = s.strip_prefix(prefix.as_str()) else {
         return false;
     };
     let Some(inner) = rest.strip_suffix(")\n") else {

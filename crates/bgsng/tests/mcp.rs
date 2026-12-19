@@ -460,7 +460,11 @@ fn queued_call_runs_after() {
         .map(|m| m["id"].clone())
         .collect();
     assert_eq!(ids, [json!(1), json!(2)]);
-    assert!(result_text(&msgs, 2).0.contains("bgsng 0.1.0"));
+    assert!(
+        result_text(&msgs, 2)
+            .0
+            .contains(concat!("bgsng ", env!("CARGO_PKG_VERSION")))
+    );
     m.assert_calls(1);
 }
 
@@ -859,7 +863,11 @@ fn cancel_during_confirmation_declines_and_serving_continues() {
         ],
     );
     m.assert_calls(0);
-    assert!(result_text(&msgs, 2).0.contains("bgsng 0.1.0"));
+    assert!(
+        result_text(&msgs, 2)
+            .0
+            .contains(concat!("bgsng ", env!("CARGO_PKG_VERSION")))
+    );
 }
 
 #[test]

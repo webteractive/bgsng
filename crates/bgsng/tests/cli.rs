@@ -1319,7 +1319,7 @@ impl bgsng::update::Runner for Ps {
     fn run(&self, program: &str, args: &[&str]) -> std::io::Result<bgsng::update::Output> {
         assert_eq!(
             (program, args),
-            ("/bin/ps", &["-A", "-o", "pid=,ppid=,args="][..])
+            ("/bin/ps", &["-ww", "-A", "-o", "pid=,ppid=,args="][..])
         );
         match &self.0 {
             Some(t) => Ok(bgsng::update::Output {

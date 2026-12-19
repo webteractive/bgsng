@@ -70,8 +70,9 @@ pub struct GlobalOpts {
 
 /// `--show-secrets` also refuses when an agent program is anywhere above bgsng in the
 /// process tree, which clearing the agent variables and faking a terminal do not hide.
-/// `/bin/ps` is named by path so nothing earlier on PATH can answer for it, and a table
-/// that cannot be read or walked refuses too.
+/// `/bin/ps` is named by path so nothing earlier on PATH can answer for it, `-ww` keeps
+/// it from cutting the args column to a terminal width, and a table that cannot be read
+/// or walked refuses too.
 fn refuse_if_agent_above(ctx: &Ctx) -> Result<()> {
     let refuse = |why: String| {
         Err(Error::Usage(format!(
@@ -79,7 +80,10 @@ fn refuse_if_agent_above(ctx: &Ctx) -> Result<()> {
              When an agent, script or MCP client drives bgsng, API keys, tokens and passwords always print as [redacted]"
         )))
     };
-    let table = match ctx.runner.run("/bin/ps", &["-A", "-o", "pid=,ppid=,args="]) {
+    let table = match ctx
+        .runner
+        .run("/bin/ps", &["-ww", "-A", "-o", "pid=,ppid=,args="])
+    {
         Ok(out) if out.ok => out.stdout,
         _ => return refuse("could not read the process table to check for an agent".into()),
     };

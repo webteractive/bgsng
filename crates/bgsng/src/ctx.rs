@@ -59,12 +59,14 @@ pub fn secrets_allowed(env: &HashMap<String, String>, stdin_is_terminal: bool) -
 /// Agent programs. A command any of them started, however many shells, `script`s or
 /// `env -u`s in between, has it as an ancestor.
 pub const AGENT_PROGRAMS: &[&str] = &["claude", "codex", "gemini", "cursor-agent", "opencode"];
-/// Interpreters whose script is the real program (`node /opt/homebrew/bin/gemini`).
-const INTERPRETERS: &[&str] = &["node", "bun", "deno", "python", "python3"];
+/// Interpreters whose script is the real program (`node /opt/homebrew/bin/gemini`),
+/// matched without a version suffix (`python3.12`, `node22`).
+const INTERPRETERS: &[&str] = &["node", "bun", "deno", "python"];
 
-/// The program a `ps` args column runs: the first word's file name, or, after an
-/// interpreter, its script's. Lowercase, and without a login shell's leading `-`.
-fn program_of(args: &str) -> Option<String> {
+/// The agent program a `ps` args column runs, if any: the first word's file name, or,
+/// after an interpreter, any later word's, since an interpreter option can take a value
+/// (`node -r ./hook claude`). Lowercase, and without a login shell's leading `-`.
+fn agent_in(args: &str) -> Option<&'static str> {
     let base = |w: &str| {
         w.trim_start_matches('-')
             .rsplit('/')
@@ -72,12 +74,21 @@ fn program_of(args: &str) -> Option<String> {
             .unwrap_or("")
             .to_ascii_lowercase()
     };
+    let agent = |w: &str| {
+        let name = base(w);
+        AGENT_PROGRAMS.iter().copied().find(|a| *a == name)
+    };
     let mut words = args.split_whitespace();
-    let first = base(words.next()?);
-    if INTERPRETERS.contains(&first.as_str()) {
-        return words.find(|w| !w.starts_with('-')).map(base);
+    let first = words.next()?;
+    if let Some(a) = agent(first) {
+        return Some(a);
     }
-    Some(first)
+    let unversioned = base(first);
+    let unversioned = unversioned.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if INTERPRETERS.contains(&unversioned) {
+        return words.find_map(agent);
+    }
+    None
 }
 
 /// Walks up from `me` through a `ps -A -o pid=,ppid=,args=` table and names the first
@@ -106,10 +117,8 @@ pub fn agent_ancestor(table: &str, me: u32) -> Result<Option<String>, String> {
         let Some((ppid, args)) = procs.get(&cur) else {
             return Err(format!("process {cur} is not in the process table"));
         };
-        if let Some(program) = program_of(args)
-            && AGENT_PROGRAMS.contains(&program.as_str())
-        {
-            return Ok(Some(program));
+        if let Some(agent) = agent_in(args) {
+            return Ok(Some(agent.into()));
         }
         cur = *ppid;
     }
@@ -332,6 +341,18 @@ mod ancestry_tests {
                 "cursor-agent",
             ),
             ("/Users/me/.local/bin/Claude", "claude"),
+            // An option that takes a value hides nothing behind it.
+            (
+                "node --require /tmp/hook.js /Users/me/.npm/bin/codex",
+                "codex",
+            ),
+            ("node -r ./hook /opt/homebrew/bin/claude", "claude"),
+            // Versioned interpreter names.
+            ("python3.12 /Users/me/.local/bin/opencode", "opencode"),
+            (
+                "/opt/homebrew/bin/node22 /opt/homebrew/bin/gemini",
+                "gemini",
+            ),
         ] {
             let table = format!("    1     0 launchd\n   10     1 {args}\n   11    10 bgsng\n");
             assert_eq!(agent_ancestor(&table, 11), Ok(Some(agent.into())), "{args}");

@@ -1443,6 +1443,53 @@ fn show_secrets_prints_them_for_a_person_at_a_terminal() {
 }
 
 #[test]
+fn integration_settings_and_credential_shapes_are_redacted() {
+    let hook = concat!(
+        "https://hooks.slack.com/services/",
+        "T000/B000/made-up-hook"
+    );
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET).path("/configured_integrations/ci1");
+        then.status(200)
+            .json_body(json!({"id": "ci1", "integration_key": "slack",
+            "configuration": {"webhook_url": hook, "channel": "#errors"},
+            "description": format!("posts to {hook}")}));
+    });
+    for json in [true, false] {
+        let mut args = vec![
+            "bgsng",
+            "integrations",
+            "configured-integrations",
+            "--id",
+            "ci1",
+        ];
+        if json {
+            args.push("--json");
+        }
+        let (code, out, err) = run_api(&server, &args);
+        assert_eq!(code, 0, "{err}");
+        assert!(!out.contains("made-up-hook"), "{out}");
+        assert!(!out.contains("#errors"), "{out}");
+        assert!(out.contains("slack"), "{out}");
+    }
+    let (code, out, _) = run_api_person(
+        &server,
+        &[
+            "bgsng",
+            "integrations",
+            "configured-integrations",
+            "--id",
+            "ci1",
+            "--json",
+            "--show-secrets",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(out.contains("made-up-hook"), "{out}");
+}
+
+#[test]
 fn credentials_in_event_metadata_are_redacted() {
     let server = MockServer::start();
     server.mock(|when, then| {

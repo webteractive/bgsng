@@ -13,6 +13,7 @@ pub mod render;
 pub mod request;
 pub mod resolve;
 pub mod safety;
+pub mod scrub;
 pub mod secret;
 pub mod spec;
 pub mod update;

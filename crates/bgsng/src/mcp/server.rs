@@ -30,7 +30,7 @@ const INSTRUCTIONS: &str = "Every tool is a bgsng CLI command (`bgsng auth login
 `bgsng errors list` is errors_list) and returns the JSON `bgsng --json` prints. Run `ops` to map \
 Bugsnag API operations to tools. Project and organization arguments accept a name or slug and \
 default to the configured ones. Destructive tools ask the user to confirm before anything is sent. \
-API keys, tokens and passwords in results read [redacted]; the user can see them in the Bugsnag dashboard.";
+API keys, tokens, passwords and integration settings in results read [redacted]; the user can see them in the Bugsnag dashboard.";
 
 /// Both directions of the stdio transport, shared between the serving loop and a
 /// confirmer that has to ask the client a question mid-call.

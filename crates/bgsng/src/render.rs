@@ -9,7 +9,8 @@ pub const EMPTY_HINT: &str = "No results. Try widening the filters, or check --p
 pub const MORE_HINT: &str = "More results: rerun with --all or --limit <n>.";
 pub const REDACTED: &str = "[redacted]";
 /// Field names that hold a credential: project and organization API keys, regenerated
-/// auth tokens, integration passwords, and the request headers apps send with events.
+/// auth tokens, integration passwords, and the request headers apps send with events
+/// (`PHP-AUTH-PW` is PHP's copy of a Basic-auth password).
 /// Matched at the end of the name, ignoring case, with `-` read as `_`, so
 /// `upload_api_key`, `auth_token` and `X-Api-Key` match while `integration_key` and
 /// `password_updated_on` do not.
@@ -24,7 +25,21 @@ const SECRET_NAME_ENDINGS: &[&str] = &[
     "privatekey",
     "authorization",
     "cookie",
+    "auth",
+    "credential",
+    "credentials",
+    "secret_key",
+    "signature",
+    "session_id",
+    "sessionid",
+    "auth_pw",
 ];
+/// Field names that start with these hold a credential too: Laravel keeps the signed-in
+/// user's password hash in the session as `password_hash_<guard>`.
+const SECRET_NAME_STARTS: &[&str] = &["password_hash_"];
+/// Integration settings: free-form, per service, and full of webhook URLs, passwords
+/// and keys under names no list can know, so every value in them is hidden.
+const SETTINGS_NAMES: &[&str] = &["configuration"];
 const MAX_COLUMNS: usize = 7;
 const MAX_CELL: usize = 60;
 
@@ -130,15 +145,24 @@ pub fn render_json(resp: &Response) -> String {
 pub fn is_secret_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase().replace('-', "_");
     SECRET_NAME_ENDINGS.iter().any(|end| name.ends_with(end))
+        || SECRET_NAME_STARTS
+            .iter()
+            .any(|start| name.starts_with(start))
 }
 
 /// Replaces every credential in a response, at any depth, with `[redacted]`. A secret
 /// field's text, number or list of those goes; `null`, `""`, booleans and nested
-/// objects stay, and objects are searched further.
+/// objects stay, and objects are searched further. Every value in integration settings
+/// goes, keeping their keys. Text holding JSON is searched as JSON, and any other text
+/// loses the credentials `scrub` finds in it by shape.
 pub fn redact_secrets(v: &mut Value) {
     match v {
         Value::Object(map) => {
             for (name, value) in map.iter_mut() {
+                if SETTINGS_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
+                    hide_values(value);
+                    continue;
+                }
                 let scalar = |x: &Value| matches!(x, Value::String(_) | Value::Number(_));
                 let hide = is_secret_name(name)
                     && match value {
@@ -155,6 +179,35 @@ pub fn redact_secrets(v: &mut Value) {
             }
         }
         Value::Array(items) => items.iter_mut().for_each(redact_secrets),
+        Value::String(text) => {
+            if let Some(clean) = redact_json_text(text).or_else(|| crate::scrub::scrub(text)) {
+                *text = clean;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Text that holds a JSON object or list, such as a Livewire component's state, with
+/// the credentials inside redacted as in any response, re-encoded; `None` when it holds
+/// none, so text without them is kept exactly as written.
+fn redact_json_text(text: &str) -> Option<String> {
+    if !text.trim_start().starts_with(['{', '[']) {
+        return None;
+    }
+    let original: Value = serde_json::from_str(text).ok()?;
+    let mut clean = original.clone();
+    redact_secrets(&mut clean);
+    (clean != original).then(|| clean.to_string())
+}
+
+/// Hides every text and number at any depth, keeping keys, booleans, `null` and `""`.
+fn hide_values(v: &mut Value) {
+    match v {
+        Value::Object(map) => map.values_mut().for_each(hide_values),
+        Value::Array(items) => items.iter_mut().for_each(hide_values),
+        Value::String(s) if s.is_empty() => {}
+        Value::String(_) | Value::Number(_) => *v = Value::String(REDACTED.into()),
         _ => {}
     }
 }
@@ -397,6 +450,11 @@ mod tests {
         for yes in [
             "api_key",
             "upload_api_key",
+            "basic_auth",
+            "aws_secret_key",
+            "credentials",
+            "x_hub_signature",
+            "session_id",
             "auth_token",
             "token",
             "Authorization",
@@ -407,6 +465,9 @@ mod tests {
             "Password",
             "apiKey",
             "private_key",
+            "PHP-AUTH-PW",
+            "password_hash_web",
+            "password_hash_sanctum",
         ] {
             assert!(is_secret_name(yes), "{yes}");
         }
@@ -417,6 +478,7 @@ mod tests {
             "project_key",
             "metadata_key",
             "password_updated_on",
+            "password_hashing_rounds",
             "tokens_count",
             "slug",
         ] {
@@ -440,6 +502,201 @@ mod tests {
                 "auth": {"token": REDACTED}, "events": [{"meta": {"client_secret": REDACTED}}]
             }])
         );
+    }
+
+    #[test]
+    fn integration_settings_hide_every_value_but_keep_their_keys() {
+        let mut v = json!({
+            "id": "ci1", "integration_key": "slack",
+            "configuration": {
+                "webhook_url": "https://example.test/hook/abc", "channel": "#errors",
+                "advanced": {"retries": 3, "enabled": true, "note": null, "ids": ["a", "b"]}
+            }
+        });
+        redact_secrets(&mut v);
+        assert_eq!(
+            v,
+            json!({
+                "id": "ci1", "integration_key": "slack",
+                "configuration": {
+                    "webhook_url": REDACTED, "channel": REDACTED,
+                    "advanced": {"retries": REDACTED, "enabled": true, "note": null,
+                                 "ids": [REDACTED, REDACTED]}
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn credential_shapes_are_hidden_in_any_field() {
+        let jwt = [
+            fake("eyJ", "hbGciOiJub25lIn0"),
+            fake("eyJ", "zdWIiOiJ4In0"),
+            "c2lnbmF0dXJl".to_string(),
+        ]
+        .join(".");
+        let pem = |body: &str| {
+            format!(
+                "{}{body}-----END RSA PRIVATE KEY-----",
+                fake("-----BEGIN RSA ", "PRIVATE KEY-----")
+            )
+        };
+        let cases: Vec<(String, String)> = vec![
+            (
+                format!(
+                    "posting to {} failed",
+                    fake(
+                        "https://hooks.slack.com/services/",
+                        "T000/B000/XXXXXXXXXXXX"
+                    )
+                ),
+                "posting to https://hooks.slack.com/services/[redacted] failed".into(),
+            ),
+            (
+                fake("https://discord.com/api/webhooks/", "123/abcDEF?wait=true"),
+                "https://discord.com/api/webhooks/[redacted]?wait=true".into(),
+            ),
+            (
+                fake(
+                    "https://acme.webhook.office.com/",
+                    "webhookb2/abc@def/IncomingWebhook/123/456",
+                ),
+                "https://acme.webhook.office.com/[redacted]".into(),
+            ),
+            (
+                format!(
+                    "db at {} down",
+                    fake("postgres://app:", "made-up-pw@db.internal:5432/app")
+                ),
+                "db at postgres://app:[redacted]@db.internal:5432/app down".into(),
+            ),
+            (
+                "GET https://api.example.test/v1?user=7&access_token=abc123&page=2".into(),
+                "GET https://api.example.test/v1?user=7&access_token=[redacted]&page=2".into(),
+            ),
+            (
+                format!(
+                    "https://maps.example.test/js?key={}&v=3",
+                    fake("AIza", "SyA1234567890abcdefghijklmnopqrstu")
+                ),
+                "https://maps.example.test/js?key=[redacted]&v=3".into(),
+            ),
+            (
+                "https://bucket.s3.example.test/f?X-Amz-Signature=deadbeef&X-Amz-Expires=60".into(),
+                "https://bucket.s3.example.test/f?X-Amz-Signature=[redacted]&X-Amz-Expires=60"
+                    .into(),
+            ),
+            (
+                "https://app.example.test/cb#access_token=abc123&state=x".into(),
+                "https://app.example.test/cb#access_token=[redacted]&state=x".into(),
+            ),
+            (
+                format!("slack said {}", fake("xoxb-", "1234567890-abcdefghij")),
+                "slack said xoxb-[redacted]".into(),
+            ),
+            (
+                format!(
+                    "{} leaked",
+                    fake("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789")
+                ),
+                "ghp_[redacted] leaked".into(),
+            ),
+            (
+                format!("charge with {}", fake("sk_live_", "abcdefghijklmnop1234")),
+                "charge with sk_live_[redacted]".into(),
+            ),
+            (
+                format!("key {}.", fake("AKIA", "ABCDEFGHIJKLMNOP")),
+                "key AKIA[redacted].".into(),
+            ),
+            (
+                "Authorization: Bearer abc.DEF123-xyz_789".into(),
+                "Authorization: Bearer [redacted]".into(),
+            ),
+            ("basic dXNlcjpwYXNz=".into(), "basic [redacted]".into()),
+            (
+                format!("jwt {jwt} expired"),
+                "jwt [redacted] expired".into(),
+            ),
+            (pem("\nMIIEowIBAAKCAQEA\n"), pem("[redacted]")),
+        ];
+        for (text, want) in cases {
+            let mut v = json!({"message": text, "deep": [{"note": text}]});
+            redact_secrets(&mut v);
+            assert_eq!(
+                v,
+                json!({"message": want, "deep": [{"note": want}]}),
+                "{text}"
+            );
+        }
+    }
+
+    /// A made-up credential joined from its prefix and body, so no whole token sits in
+    /// the source for secret scanners to flag.
+    fn fake(prefix: &str, body: &str) -> String {
+        format!("{prefix}{body}")
+    }
+
+    #[test]
+    fn ordinary_text_is_left_alone() {
+        for text in [
+            "https://app.bugsnag.com/acme/web/errors/5f1?filters[event.since]=30d&page=2",
+            "https://github.com/acme/web/commit/3bb81491d1eb2a6e0c9f5e7a4b3c2d1e0f9a8b7c",
+            "git@github.com:acme/web.git",
+            "ssh://git@example.test/acme/web.git",
+            "https://user@example.test/path",
+            "basic authentication failed for this user",
+            "bearer token missing from the request",
+            "Undefined index: token",
+            "5f9b1c2e3a4b5c6d7e8f9a0b",
+            concat!("the AKIA prefix and TAKIA", "ABCDEFGHIJKLMNOP"),
+            "see https://hooks.slack.com/ for setup",
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+        ] {
+            let mut v = json!({"message": text});
+            redact_secrets(&mut v);
+            assert_eq!(v, json!({"message": text}), "{text}");
+        }
+    }
+
+    #[test]
+    fn json_held_in_text_is_redacted_by_name_inside() {
+        // A Livewire request carries each component's whole state as one JSON string.
+        let snapshot = json!({
+            "data": {"email": "a@example.test", "password": "made-up-pw",
+                     "form": [{"api_key": "made-up-key", "name": "Acme"}, {"s": "form"}]},
+            "memo": {"name": "login"}
+        })
+        .to_string();
+        let mut v = json!({"request": {"params": {"components": [{"snapshot": snapshot}]}}});
+        redact_secrets(&mut v);
+        let text = v["request"]["params"]["components"][0]["snapshot"]
+            .as_str()
+            .expect("still text");
+        assert_eq!(
+            serde_json::from_str::<Value>(text).unwrap(),
+            json!({
+                "data": {"email": "a@example.test", "password": REDACTED,
+                         "form": [{"api_key": REDACTED, "name": "Acme"}, {"s": "form"}]},
+                "memo": {"name": "login"}
+            })
+        );
+    }
+
+    #[test]
+    fn json_held_in_text_without_secrets_keeps_its_exact_text() {
+        for text in [
+            r#"{"scheme":"https"}"#,
+            "{ \"a\": 1,  \"b\": [true] }",
+            "[1, 2]",
+            "{}",
+            "{not json",
+            "[warning] disk {almost} full",
+        ] {
+            let mut v = json!({"cf-visitor": text});
+            redact_secrets(&mut v);
+            assert_eq!(v, json!({"cf-visitor": text}), "{text}");
+        }
     }
 
     #[test]
